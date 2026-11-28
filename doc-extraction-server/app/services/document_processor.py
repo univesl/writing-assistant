@@ -16,6 +16,7 @@ from typing import Dict, Optional
 import asyncio
 
 from .field_extractor import FieldExtractor, AVAILABLE_MODELS
+from .glm_upstream import now_str as _now
 
 from ..services.mineru_service import mineru_service
 
@@ -192,7 +193,7 @@ _LLM_EXTRACT_SEMAPHORE = threading.BoundedSemaphore(int(os.getenv("FIELD_EXTRACT
 _LLM_EXTRACT_QUEUE_WAIT_S = float(os.getenv("FIELD_EXTRACTION_QUEUE_WAIT_S", "60"))
 
 
-def extract_fields_from_content(content: str, model_name: str = "qwen2.5-72b", supplemental_content: str = "") -> tuple[Dict[str, str], str | None]:
+def extract_fields_from_content(content: str, model_name: str = "qwen2.5-72b", supplemental_content: str = "", request_id: str = "-") -> tuple[Dict[str, str], str | None]:
     """
     从文档内容提取字段；返回 (fields, error)，error 非 None 表示提取失败及原因
     （上游未响应 / 上游拒绝 / 模型未返回内容 / 排队超时），成功时为 None
@@ -200,17 +201,17 @@ def extract_fields_from_content(content: str, model_name: str = "qwen2.5-72b", s
     t_wait = time.monotonic()
     if not _LLM_EXTRACT_SEMAPHORE.acquire(timeout=_LLM_EXTRACT_QUEUE_WAIT_S):
         waited = time.monotonic() - t_wait
-        print(f"[字段提取] 排队 {waited:.0f}s 仍未获得执行名额，放弃", flush=True)
+        print(f"[字段提取] {_now()} rid={request_id} 排队 {waited:.0f}s 仍未获得执行名额，放弃", flush=True)
         return {}, f"服务繁忙：排队等待超过 {waited:.0f}s，请稍后重试"
     waited = time.monotonic() - t_wait
     if waited > 1:
-        print(f"[字段提取] 并发限流排队 {waited:.0f}s 后开始执行", flush=True)
+        print(f"[字段提取] {_now()} rid={request_id} 并发限流排队 {waited:.0f}s 后开始执行", flush=True)
     try:
         extractor = FieldExtractor.from_model(model_name)
-        results = extractor.extract(content, supplemental_content=supplemental_content)
+        results = extractor.extract(content, supplemental_content=supplemental_content, request_id=request_id)
         return results, getattr(extractor, "last_error", None)
     except Exception as e:
-        print(f"[ERROR] 字段提取失败: {e}")
+        print(f"[ERROR] {_now()} rid={request_id} 字段提取失败: {e}", flush=True)
         return {}, f"提取异常: {type(e).__name__}: {str(e)[:120]}"
     finally:
         _LLM_EXTRACT_SEMAPHORE.release()

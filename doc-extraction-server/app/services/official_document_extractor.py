@@ -1,7 +1,9 @@
 import base64
 import os
+import re
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,9 +18,9 @@ from .document_processor import (
 from .region_ocr import extract_first_page_top_left
 
 
-# 2026-09-28 起内容检查只用二合一 /all-check 接口（敏感+不规范+错别字），
-# 其响应原样透传给调用方，不做字段拼装；旧 /guard 与 /quality-check 已弃用
-ALL_CHECK_URL = os.getenv("ALL_CHECK_URL", "https://07b503.xhang.buaa.edu.cn:52811/all-check")
+# 内容检查上游（敏感+不规范+错别字）：2026-11-24 起按指定使用 /quality-check（以 .env 的 ALL_CHECK_URL 为准），
+# 其响应原样透传给调用方，不做字段拼装
+ALL_CHECK_URL = os.getenv("ALL_CHECK_URL", "https://07b503.xhang.buaa.edu.cn:52811/quality-check")
 ALL_CHECK_TIMEOUT = float(os.getenv("ALL_CHECK_TIMEOUT", "180"))
 
 
@@ -59,11 +61,12 @@ def extract_from_base64(
             temp_file.write(file_bytes)
             temp_path = Path(temp_file.name)
 
+        request_id = uuid.uuid4().hex[:8]  # 仅用于串联日志
         ocr_result = {"text": "", "confidence": 0.0, "error": "仅对 PDF 启用"}
         if Path(filename).suffix.lower() == ".pdf":
             with ThreadPoolExecutor(max_workers=2) as executor:
                 parsed_future = executor.submit(parse_document, temp_path)
-                ocr_future = executor.submit(extract_first_page_top_left, temp_path)
+                ocr_future = executor.submit(extract_first_page_top_left, temp_path, request_id)
                 parsed_content = parsed_future.result()
                 ocr_result = ocr_future.result()
         else:
@@ -72,8 +75,9 @@ def extract_from_base64(
             raise DocumentParseError("文档解析失败")
 
         extracted_fields, extraction_error = extract_fields_from_content(
-            parsed_content, model_name, ocr_result.get("text", "")
+            parsed_content, model_name, ocr_result.get("text", ""), request_id=request_id
         )
+        _apply_receipt_from_vision(extracted_fields, ocr_result)
 
         result = {
             "filename": filename,
@@ -91,6 +95,29 @@ def extract_from_base64(
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+_DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
+
+
+def _apply_receipt_from_vision(fields: dict, ocr_result: dict) -> None:
+    """收文编号/收文日期只认视觉识别：VLM 按固定格式给出时直接采用，避免文本模型二次改写。
+
+    - 收文编号：原样采用（识别不准也原样返回，不做任何校正）；
+    - 收文日期：仅做格式统一（2026-09-17 → 2026年9月17日），解析不了则保留文本模型结果；
+    - VLM 没按格式输出或输出为空时，不覆盖（保持文本模型基于同一份视觉结果的填写）。
+    """
+    if not fields:
+        return
+    receipt_no = ocr_result.get("receipt_no")
+    if receipt_no and "收文编号" in fields:
+        fields["收文编号"] = receipt_no
+    receipt_date = ocr_result.get("receipt_date")
+    if receipt_date and "收文日期" in fields:
+        m = _DATE_RE.search(receipt_date)
+        if m:
+            year, month, day = (int(x) for x in m.groups())
+            fields["收文日期"] = f"{year}年{month}月{day}日"
 
 
 def guard_file_from_base64(filename: str, content_base64: str) -> dict:

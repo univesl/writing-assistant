@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import requests
 
+from .glm_upstream import (
+    UPSTREAM_FAILURE_STATUS,
+    now_str,
+    reasoning_extras,
+    upstream_breaker,
+)
+
 
 # 预定义模型配置（2026-09-16 移除 h3i 平台默认值，部署环境必须显式配置 FIELD_EXTRACTION_API_URL）
 def _field_base_url() -> str:
@@ -31,6 +38,10 @@ FIELD_EXTRACTION_TIMEOUT = float(os.getenv("FIELD_EXTRACTION_TIMEOUT", "150"))
 # 整个提取过程（含所有重试）的总时长预算；到点即停止重试并带原因返回，
 # 避免并发时单个请求无限期占住线程（此前最坏 180s×3+退避 ≈ 550s，实测出现 743s）
 FIELD_EXTRACTION_TOTAL_BUDGET = float(os.getenv("FIELD_EXTRACTION_TOTAL_BUDGET", "150"))
+# 送入模型的正文长度上限：超长时保留头部 + 尾部（文末落款/成文日期在尾部），中间省略。
+# 25 页公文样本约 1.2 万字，默认上限下不会被截断。
+FIELD_EXTRACTION_MAX_CHARS = int(os.getenv("FIELD_EXTRACTION_MAX_CHARS", "20000"))
+FIELD_EXTRACTION_TAIL_CHARS = int(os.getenv("FIELD_EXTRACTION_TAIL_CHARS", "4000"))
 
 
 AVAILABLE_MODELS = {
@@ -125,17 +136,19 @@ class FieldExtractor:
             raise ValueError(f"未知模型: {model_name}. 可用模型: {list(AVAILABLE_MODELS.keys())}")
         return cls(model_name=model_name)
 
-    def extract(self, content: str, supplemental_content: str = "") -> Dict[str, str]:
+    def extract(self, content: str, supplemental_content: str = "", request_id: str = "-") -> Dict[str, str]:
         """
         从文档内容提取字段（全部使用大模型）
-        
+
         Args:
             content: 文档文本内容
-            
+            request_id: 仅用于日志串联
+
         Returns:
             {字段名: 提取值}
         """
         self.last_error = None  # 最近一次失败原因（成功为 None），供上层区分故障类型
+        self.request_id = request_id
         # 全部使用 LLM 提取
         llm_results = self._extract_by_llm(content, self.fields, supplemental_content)
 
@@ -199,9 +212,12 @@ class FieldExtractor:
         """LLM 提取（使用大模型从文档中提取所有字段）"""
         if not fields:
             return {}
+        rid = getattr(self, "request_id", "-")
+        empty = {f.name: "" for f in fields}
 
-        # 2026-11-26: 移除原 8000 字截断——自部署模型无需节省 token，静默截断会让
-        # 长文件后半部分的日期、文末落款等字段丢失，且调用方无从察觉。全文送入模型。
+        # 2026-11-26 移除了旧的 8000 字硬截断（会丢文末落款日期）；2026-11-29 改为宽松上限，
+        # 超长时保留头部 + 尾部，防极端长文拖慢上游
+        content = _cap_content(content)
 
         # 2026-09-21: 精简 prompt——冗长规则措辞会触发 GLM 超长思考（1.5万+字），
         # 耗尽 max_tokens 导致正文为空；紧凑版实测可正常输出全部字段
@@ -212,7 +228,8 @@ class FieldExtractor:
 - 来文字号=发文机关的文号（标题下方或版头处，如"京气发〔2026〕31号"），正文没有则为空；
 - 收文编号=【收文登记章识别结果】里本校的收文编号那一行（如"行政上级〔2026〕1078号"），与来文字号是两回事，不要混填；识别结果里有该行就原样填入（哪怕数字可能有误），没有才为空；
 - 收文日期=【收文登记章识别结果】里的日期（Date 行），有就填，没有则为空；
-- 日期输出"2024年3月15日"格式；时间节点=提取文中出现的**全部日期**，只输出日期本身（每个日期都与原文日期同格式，如"2026年12月10日"），不要带任何事项、活动或描述文字；多个日期用全角分号"；"分隔，重复日期只保留一次；文中没有日期则为空；紧急程度取关键词（特急/急件/加急/平件），无明文则为空。"""
+- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）只用于收文日期，不要拿它填原文日期；
+- 日期输出"2024年3月15日"格式；时间节点=提取正文中出现的**全部日期**（包括落款的成文日期；不包括【收文登记章识别结果】里的日期），只输出日期本身（每个日期都与原文日期同格式，如"2026年12月10日"），不要带任何事项、活动或描述文字；多个日期用全角分号"；"分隔，重复日期只保留一次；文中没有日期则为空；紧急程度取关键词（特急/急件/加急/平件），无明文则为空。"""
 
         if supplemental_content:
             supplemental_prompt = f"\n\n【收文登记章识别结果】（首页左上角，含本校收文编号、收文日期等）\n{supplemental_content[:3000]}\n"
@@ -221,16 +238,23 @@ class FieldExtractor:
         user_content = content + supplemental_prompt
 
         # 2026-09-16: 对上游瞬时故障(限流/网关超时/网络抖动)自动重试，避免静默返回空字段
-        retryable_status = {429, 500, 502, 503, 504}
+        retryable_status = UPSTREAM_FAILURE_STATUS
         max_attempts = 2  # 上游故障时第 3 次同样失败，只会让调用方多等一轮
         deadline = time.monotonic() + FIELD_EXTRACTION_TOTAL_BUDGET
+        budget_error = f"上游响应过慢，已用尽 {FIELD_EXTRACTION_TOTAL_BUDGET:.0f}s 总时长预算"
         for attempt in range(1, max_attempts + 1):
             # 剩余预算不足一次调用则不再重试，直接带原因返回（保证有结果）
             remaining = deadline - time.monotonic()
             if attempt > 1 and remaining < 20:
-                self.last_error = f"上游响应过慢，已用尽 {FIELD_EXTRACTION_TOTAL_BUDGET:.0f}s 总时长预算"
-                return {f.name: "" for f in fields}
+                self.last_error = budget_error
+                return empty
+            # 上游连续失败时熔断：直接返回，不再向故障中的上游堆积请求
+            if not upstream_breaker.allow():
+                print(f"[字段提取] {now_str()} rid={rid} 上游熔断中，跳过调用", flush=True)
+                self.last_error = "上游未响应: 上游连续失败，暂停调用"
+                return empty
             per_call_timeout = min(FIELD_EXTRACTION_TIMEOUT, max(remaining, 10))
+            stats = {"t0": time.monotonic(), "ttfb": None, "finish": None, "usage": {}}
             try:
                 # 2026-09-21: 上游网关对非流式请求有 60s 硬超时，GLM 长思考会被 504 掐断，
                 # 改用流式调用并聚合 content（流式下网关只限制读间隔，token 持续流出即可）
@@ -247,94 +271,134 @@ class FieldExtractor:
                             {"role": "user", "content": user_content}
                         ],
                         "temperature": 0.1,
-                        # GLM5.3-Flash：思考计入 max_tokens 预算，实测长文思考 1k~14k 字。
-                        # 防思考爆的双重保险：①下发关思考参数（可压制大部分，但不保证完全关掉）
-                        # ②预算给到 16000，即使仍有残留思考也装得下，正文不会被挤空
+                        # GLM5.3-Flash 的思考计入 max_tokens。2026-11-29 实测：该网关忽略 enable_thinking，
+                        # 只有 reasoning_effort=low 能把思考压到几十 token（见 glm_upstream.py）。
+                        # enable_thinking 保留无害；16000 预算作为兜底，正文不会被思考挤空。
                         "chat_template_kwargs": {"enable_thinking": False},
+                        **reasoning_extras("FIELD_EXTRACTION_REASONING_EFFORT"),
                         "max_tokens": 16000,
-                        "stream": True
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
                     },
                     timeout=per_call_timeout,
                     stream=True
                 ) as response:
                     # SSE 流未带 charset 时 requests 会用 latin-1 解码，中文全部变乱码导致字段匹配失败
                     response.encoding = "utf-8"
-                    if response.status_code != 200:
-                        if response.status_code in retryable_status and attempt < max_attempts:
-                            print(f"[字段提取] API 返回错误: {response.status_code}（第 {attempt}/{max_attempts} 次，稍后重试）")
+                    status = response.status_code
+                    if status != 200:
+                        self._log_call(rid, attempt, status, stats, 0)
+                        if status in retryable_status:
+                            upstream_breaker.record_failure()
+                        if status in retryable_status and attempt < max_attempts:
+                            print(f"[字段提取] {now_str()} rid={rid} API 返回错误: {status}（第 {attempt}/{max_attempts} 次，稍后重试）", flush=True)
                             time.sleep(5 * attempt)
                             continue
-                        print(f"[字段提取] API 返回错误: {response.status_code}")
-                        self.last_error = f"上游拒绝: HTTP {response.status_code}"
-                        return {f.name: "" for f in fields}
+                        print(f"[字段提取] {now_str()} rid={rid} API 返回错误: {status}", flush=True)
+                        self.last_error = f"上游拒绝: HTTP {status}"
+                        return empty
 
-                    chunks = []
-                    for line in response.iter_lines(decode_unicode=True):
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            delta = (json.loads(data).get("choices") or [{}])[0].get("delta") or {}
-                        except (ValueError, IndexError):
-                            continue
-                        if delta.get("content"):
-                            chunks.append(delta["content"])
-                    text = "".join(chunks)
+                    text, over_budget = self._read_stream(response, deadline, stats)
 
+                self._log_call(rid, attempt, 200, stats, len(text), over_budget=over_budget)
                 parsed = self._parse_llm_response(text, fields)
-                if any(parsed.values()) or attempt >= max_attempts:
-                    if not any(parsed.values()):
-                        self.last_error = "模型未返回内容（重试耗尽）"
+                if over_budget:
+                    # 流式输出持续不断但总耗时超预算：中断并带原因返回（此前流内不检查预算，可无限拖长）
+                    upstream_breaker.record_failure()
+                    if any(parsed.values()):
+                        return parsed
+                    self.last_error = budget_error
+                    return empty
+                upstream_breaker.record_success()
+                if any(parsed.values()):
                     return parsed
-                # GLM 思考过程较长时可能耗尽 max_tokens 导致正文为空，重试
-                print(f"[字段提取] 模型返回空结果（第 {attempt}/{max_attempts} 次，重试）")
+                # finish=length 说明输出被 max_tokens 截断，原样重试大概率仍然为空，不再浪费预算
+                if stats["finish"] == "length" or attempt >= max_attempts:
+                    self.last_error = "模型未返回内容（重试耗尽）"
+                    return parsed
+                print(f"[字段提取] {now_str()} rid={rid} 模型返回空结果（第 {attempt}/{max_attempts} 次，重试）", flush=True)
                 time.sleep(3)
                 continue
 
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError) as e:
+                upstream_breaker.record_failure()
+                self._log_call(rid, attempt, type(e).__name__, stats, 0)
                 if attempt < max_attempts:
-                    print(f"[字段提取] 网络异常: {e}（第 {attempt}/{max_attempts} 次，稍后重试）")
+                    print(f"[字段提取] {now_str()} rid={rid} 网络异常: {e}（第 {attempt}/{max_attempts} 次，稍后重试）", flush=True)
                     time.sleep(5 * attempt)
                     continue
-                print(f"[字段提取] LLM提取失败: {e}")
+                print(f"[字段提取] {now_str()} rid={rid} LLM提取失败: {e}", flush=True)
                 self.last_error = f"上游未响应: {type(e).__name__}"
-                return {f.name: "" for f in fields}
+                return empty
             except Exception as e:
-                print(f"[字段提取] LLM提取失败: {e}")
+                print(f"[字段提取] {now_str()} rid={rid} LLM提取失败: {e}", flush=True)
                 self.last_error = f"提取异常: {type(e).__name__}: {str(e)[:120]}"
-                return {f.name: "" for f in fields}
+                return empty
+        self.last_error = self.last_error or "模型未返回内容（重试耗尽）"
+        return empty
+
+    @staticmethod
+    def _read_stream(response, deadline: float, stats: dict):
+        """聚合 SSE 流的正文；记录首包时间、finish_reason、usage。返回 (正文, 是否超出总预算)。"""
+        chunks = []
+        for line in response.iter_lines(decode_unicode=True):
+            if stats["ttfb"] is None:
+                stats["ttfb"] = time.monotonic() - stats["t0"]
+            if time.monotonic() > deadline:
+                return "".join(chunks), True
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("usage"):
+                stats["usage"] = obj["usage"]
+            choice = (obj.get("choices") or [{}])[0] or {}
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                chunks.append(delta["content"])
+            if choice.get("finish_reason"):
+                stats["finish"] = choice["finish_reason"]
+        return "".join(chunks), False
+
+    @staticmethod
+    def _log_call(rid, attempt, status, stats, out_len, over_budget=False):
+        """每次上游调用一行日志（不含正文与密钥），用于排查慢/空/截断。"""
+        usage = stats.get("usage") or {}
+        reasoning = usage.get("reasoning_tokens")
+        if reasoning is None:
+            reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        ttfb = stats.get("ttfb")
+        ttfb_text = "-" if ttfb is None else f"{ttfb:.1f}s"
+        print(
+            f"[字段提取] {now_str()} rid={rid} attempt={attempt} http={status} "
+            f"ttfb={ttfb_text} total={time.monotonic() - stats['t0']:.1f}s "
+            f"finish={stats.get('finish') or '-'} reasoning_tok={'-' if reasoning is None else reasoning} "
+            f"completion_tok={usage.get('completion_tokens', '-')} out_len={out_len}"
+            + (" over_budget=1" if over_budget else ""),
+            flush=True,
+        )
 
     def _parse_llm_response(self, text: str, fields: List[FieldDef]) -> Dict[str, str]:
-        """解析 LLM 返回"""
-        field_names = {f.name for f in fields}
-        results = {name: "" for name in field_names}
+        """解析 LLM 返回（兼容 ```json 围栏、前后多余文字；列表值用"；"拼接）"""
+        results = {f.name: "" for f in fields}
         invalid = {"未提及", "无", "null", "None", "不详", ""}
-
-        try:
-            data = json.loads(text)
-            for key in field_names:
-                if key in data:
-                    value = str(data[key]).strip()
-                    if value and value not in invalid:
-                        results[key] = value
+        data = _load_json_object(text)
+        if not data:
             return results
-        except json.JSONDecodeError:
-            # 尝试提取 JSON 块
-            import re
-            match = re.search(r'\{[\s\S]*?\}', text)
-            if match:
-                try:
-                    data = json.loads(match.group())
-                    for key in field_names:
-                        if key in data:
-                            value = str(data[key]).strip()
-                            if value and value not in invalid:
-                                results[key] = value
-                except:
-                    pass
-            return results
+        for key in results:
+            if key in data:
+                value = _to_text(data[key])
+                if value and value not in invalid:
+                    results[key] = value
+        return results
 
     def _clean_value(self, value: str, field_name: str) -> str:
         """清理值"""
@@ -353,3 +417,49 @@ class FieldExtractor:
             "filled": filled,
             "fill_rate": f"{filled/len(self.fields)*100:.1f}%"
         }
+
+
+def _cap_content(content: str) -> str:
+    """正文超过上限时保留头部 + 尾部（尾部含落款与成文日期），中间省略。"""
+    limit = FIELD_EXTRACTION_MAX_CHARS
+    if limit <= 0 or len(content) <= limit:
+        return content
+    tail = min(FIELD_EXTRACTION_TAIL_CHARS, limit // 2)
+    head = limit - tail
+    return content[:head] + "\n……（中间内容过长已省略）……\n" + content[-tail:]
+
+
+def _load_json_object(text: str):
+    """从模型输出中取出 JSON 对象；失败返回 None。"""
+    if not text:
+        return None
+    s = text.strip()
+    # reasoning_effort=low 下模型基本都会包一层 ```json ... ``` 围栏
+    s = re.sub(r"^```[A-Za-z]*\s*", "", s)
+    s = re.sub(r"\s*```\s*$", "", s)
+    candidates = [s]
+    start, end = s.find("{"), s.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(s[start:end + 1])  # 首个 { 到最后一个 }，值里含 } 也不会截断
+    match = re.search(r"\{[\s\S]*?\}", s)
+    if match:
+        candidates.append(match.group())
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _to_text(value) -> str:
+    """字段值统一为字符串：列表用全角分号拼接（避免输出 "['a', 'b']"）。"""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "；".join(t for t in (_to_text(v) for v in value) if t)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value).strip()

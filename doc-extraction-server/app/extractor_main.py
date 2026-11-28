@@ -1,8 +1,11 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
+import os
 import traceback as _tb
 from pathlib import Path
 import time
 
+from anyio import to_thread
 from dotenv import load_dotenv
 
 from fastapi import FastAPI, Request
@@ -17,10 +20,21 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 from .routers import official_document_extractions as official_document_extractions_router
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 2026-11-29: 同步路由（extractions/file-guard）与 text-guard 的批量审查共用 anyio 线程池（默认 40），
+    # 单个字段提取可占用线程数分钟，扩容避免互相饿死。只扩容，不改任何路由行为。
+    limiter = to_thread.current_default_thread_limiter()
+    limiter.total_tokens = max(limiter.total_tokens, int(os.getenv("THREADPOOL_SIZE", "64")))
+    print(f"[启动] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 线程池上限 {limiter.total_tokens}", flush=True)
+    yield
+
+
 app = FastAPI(
     title="Document Extraction Service",
     version="2.0.0",
     description="公文解析服务：文件/文本内容检查（透传上游二合一接口）+ 公文字段提取（LLM）。",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

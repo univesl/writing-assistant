@@ -1,0 +1,232 @@
+"""字段提取 / 收文章识别的单元测试（全部 mock 上游，不发真实请求）。"""
+
+import json
+import unittest
+from unittest.mock import MagicMock, patch
+
+import requests
+
+from app.services import field_extractor as fe
+from app.services import region_ocr
+from app.services.glm_upstream import CircuitBreaker, upstream_breaker
+from app.services.official_document_extractor import _apply_receipt_from_vision
+
+
+def _sse(*objs, done=True):
+    lines = [f"data: {json.dumps(o, ensure_ascii=False)}" for o in objs]
+    if done:
+        lines.append("data: [DONE]")
+    return lines
+
+
+def _stream_response(lines, status=200):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.iter_lines.return_value = iter(lines)
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def _content_chunks(text, finish="stop", usage=None):
+    objs = [{"choices": [{"delta": {"content": text}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": finish}]}]
+    if usage:
+        objs.append({"choices": [], "usage": usage})
+    return _sse(*objs)
+
+
+FIELDS = [fe.FieldDef("文件标题", ""), fe.FieldDef("时间节点", ""), fe.FieldDef("收文编号", "")]
+
+
+class FieldExtractorTests(unittest.TestCase):
+    def setUp(self):
+        upstream_breaker.reset()
+        self.extractor = fe.FieldExtractor(
+            llm_config={"model": "m", "base_url": "http://upstream.test/v1", "api_key": "k"},
+            fields=FIELDS,
+        )
+        sleep_patch = patch("app.services.field_extractor.time.sleep")
+        self.addCleanup(sleep_patch.stop)
+        sleep_patch.start()
+
+    def tearDown(self):
+        upstream_breaker.reset()
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_payload_sets_reasoning_effort_and_parses_fenced_json(self, mock_post):
+        body = '```json\n{"文件标题": "关于{测试}的通知", "时间节点": ["2026年1月1日", "2026年2月1日"]}\n```'
+        mock_post.return_value = _stream_response(
+            _content_chunks(body, usage={"completion_tokens": 30, "reasoning_tokens": 2}))
+
+        result = self.extractor.extract("正文", request_id="t1")
+
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["stream_options"], {"include_usage": True})
+        self.assertEqual(result["文件标题"], "关于{测试}的通知")
+        self.assertEqual(result["时间节点"], "2026年1月1日；2026年2月1日")
+        self.assertEqual(result["收文编号"], "")
+        self.assertIsNone(self.extractor.last_error)
+
+    @patch.dict("os.environ", {"FIELD_EXTRACTION_REASONING_EFFORT": ""})
+    @patch("app.services.field_extractor.requests.post")
+    def test_reasoning_effort_can_be_disabled_by_env(self, mock_post):
+        mock_post.return_value = _stream_response(_content_chunks('{"文件标题": "A"}'))
+        self.extractor.extract("正文")
+        self.assertNotIn("reasoning_effort", mock_post.call_args.kwargs["json"])
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_truncated_output_is_not_retried(self, mock_post):
+        mock_post.return_value = _stream_response(_content_chunks("", finish="length"))
+
+        result = self.extractor.extract("正文")
+
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertFalse(any(result.values()))
+        self.assertEqual(self.extractor.last_error, "模型未返回内容（重试耗尽）")
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_empty_output_with_stop_is_retried_once(self, mock_post):
+        mock_post.side_effect = [
+            _stream_response(_content_chunks("", finish="stop")),
+            _stream_response(_content_chunks('{"文件标题": "B"}')),
+        ]
+        result = self.extractor.extract("正文")
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(result["文件标题"], "B")
+        self.assertIsNone(self.extractor.last_error)
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_retryable_status_then_success(self, mock_post):
+        mock_post.side_effect = [
+            _stream_response([], status=503),
+            _stream_response(_content_chunks('{"文件标题": "C"}')),
+        ]
+        result = self.extractor.extract("正文")
+        self.assertEqual(result["文件标题"], "C")
+        self.assertIsNone(self.extractor.last_error)
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_non_retryable_status_keeps_error_contract(self, mock_post):
+        mock_post.return_value = _stream_response([], status=404)
+        self.extractor.extract("正文")
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(self.extractor.last_error, "上游拒绝: HTTP 404")
+
+    @patch("app.services.field_extractor.FIELD_EXTRACTION_TOTAL_BUDGET", 0.0)
+    @patch("app.services.field_extractor.requests.post")
+    def test_stream_is_cut_when_total_budget_exceeded(self, mock_post):
+        mock_post.return_value = _stream_response(_content_chunks('{"文件标题": "D"'))
+        result = self.extractor.extract("正文")
+        self.assertFalse(any(result.values()))
+        self.assertTrue(self.extractor.last_error.startswith("上游响应过慢"))
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_circuit_breaker_opens_after_consecutive_failures(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ReadTimeout("slow")
+
+        self.extractor.extract("正文")  # 2 次失败
+        self.assertEqual(self.extractor.last_error, "上游未响应: ReadTimeout")
+        self.extractor.extract("正文")  # 第 3 次失败触发熔断，第 2 次尝试被拦截
+        self.assertEqual(self.extractor.last_error, "上游未响应: 上游连续失败，暂停调用")
+        calls = mock_post.call_count
+        self.extractor.extract("正文")  # 熔断期内不再调用上游
+        self.assertEqual(mock_post.call_count, calls)
+        self.assertTrue(self.extractor.last_error.startswith("上游未响应:"))
+
+    def test_breaker_resets_on_success_and_reopens_after_cooldown_failure(self):
+        breaker = CircuitBreaker(threshold=2, cooldown_s=0)
+        breaker.record_failure()
+        breaker.record_success()
+        breaker.record_failure()
+        self.assertTrue(breaker.allow())
+        breaker.record_failure()  # 达到阈值，cooldown=0 立即可放行
+        self.assertTrue(breaker.allow())
+        self.assertEqual(breaker._failures, 1)  # 冷却后再失败一次就会重新熔断
+
+    def test_long_content_keeps_head_and_tail(self):
+        with patch.object(fe, "FIELD_EXTRACTION_MAX_CHARS", 100), patch.object(fe, "FIELD_EXTRACTION_TAIL_CHARS", 20):
+            text = "头" * 50 + "中" * 200 + "落款2026年1月1日" + "尾" * 5
+            capped = fe._cap_content(text)
+        self.assertTrue(capped.startswith("头" * 50))
+        self.assertTrue(capped.endswith("落款2026年1月1日" + "尾" * 5))
+        self.assertLess(len(capped), len(text))
+        self.assertEqual(fe._cap_content("短文本"), "短文本")
+
+    def test_parse_handles_plain_and_noisy_output(self):
+        parse = self.extractor._parse_llm_response
+        self.assertEqual(parse('{"文件标题": "E"}', FIELDS)["文件标题"], "E")
+        self.assertEqual(parse('结果如下：{"文件标题": "F", "收文编号": "无"}谢谢', FIELDS),
+                         {"文件标题": "F", "时间节点": "", "收文编号": ""})
+        self.assertEqual(parse("not json", FIELDS), {"文件标题": "", "时间节点": "", "收文编号": ""})
+        self.assertEqual(parse("", FIELDS)["文件标题"], "")
+
+
+class ReceiptVisionTests(unittest.TestCase):
+    def setUp(self):
+        upstream_breaker.reset()
+        for name, value in {"VLM_API_URL": "http://vlm.test/v1", "VLM_API_KEY": "k", "VLM_MODEL": "m"}.items():
+            p = patch.object(region_ocr, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for target in ("app.services.region_ocr._render_top_left_png", "app.services.region_ocr.time.sleep"):
+            p = patch(target, return_value=b"png")
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        upstream_breaker.reset()
+
+    def test_parse_receipt_lines(self):
+        text = "From: To:北京航空航天大学办公室\nDate:2026-09-17 Time:15:18:43\n行政上级[2026]1078号\n收文编号：行政上级[2026]1078号\n收文日期: 2026-09-17"
+        self.assertEqual(region_ocr.parse_receipt_lines(text),
+                         {"receipt_no": "行政上级[2026]1078号", "receipt_date": "2026-09-17"})
+        self.assertEqual(region_ocr.parse_receipt_lines("收文编号：\n收文日期：无"),
+                         {"receipt_no": "", "receipt_date": ""})
+        self.assertEqual(region_ocr.parse_receipt_lines("只有自由文本"),
+                         {"receipt_no": None, "receipt_date": None})
+
+    @staticmethod
+    def _vlm_response(content, status=200, finish="stop"):
+        resp = MagicMock()
+        resp.status_code = status
+        resp.json.return_value = {"choices": [{"message": {"content": content}, "finish_reason": finish}],
+                                  "usage": {"reasoning_tokens": 1}}
+        return resp
+
+    @patch("app.services.region_ocr.requests.post")
+    def test_vision_success_returns_receipt_fields(self, mock_post):
+        mock_post.return_value = self._vlm_response("行政上级1078号\n收文编号：行政上级1078号\n收文日期：2026-09-17")
+        result = region_ocr.extract_first_page_top_left("x.pdf", request_id="t")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["receipt_no"], "行政上级1078号")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["reasoning_effort"], "low")
+
+    @patch("app.services.region_ocr.requests.post")
+    def test_vision_empty_content_is_retried_then_fails(self, mock_post):
+        mock_post.return_value = self._vlm_response("", finish="length")
+        result = region_ocr.extract_first_page_top_left("x.pdf")
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(result["text"], "")
+        self.assertIsNone(result["receipt_no"])
+        self.assertTrue(result["error"].startswith("VLM识别失败"))
+
+    def test_apply_receipt_from_vision(self):
+        fields = {"收文编号": "文本模型改写的", "收文日期": "", "文件标题": "T"}
+        _apply_receipt_from_vision(fields, {"receipt_no": "行政上级12036]1078号", "receipt_date": "2026-09-17"})
+        self.assertEqual(fields, {"收文编号": "行政上级12036]1078号", "收文日期": "2026年9月17日", "文件标题": "T"})
+
+        fields = {"收文编号": "保留", "收文日期": "保留"}
+        _apply_receipt_from_vision(fields, {"receipt_no": None, "receipt_date": "看不清"})
+        self.assertEqual(fields, {"收文编号": "保留", "收文日期": "保留"})
+
+        empty = {}
+        _apply_receipt_from_vision(empty, {"receipt_no": "X"})
+        self.assertEqual(empty, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
