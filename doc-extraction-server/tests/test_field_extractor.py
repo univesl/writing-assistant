@@ -214,6 +214,23 @@ class ReceiptVisionTests(unittest.TestCase):
         self.assertIsNone(result["receipt_no"])
         self.assertTrue(result["error"].startswith("VLM识别失败"))
 
+    def test_receipt_date_disabled_by_default(self):
+        # 默认不识别收文日期：字段保留但固定为空，即使文本模型或视觉结果给了值
+        fields = {"收文编号": "", "收文日期": "1996年10月6日", "文件标题": "T"}
+        _apply_receipt_from_vision(fields, {"receipt_no": "行政上级[2026]1078号", "receipt_date": "2026-09-17"})
+        self.assertEqual(fields, {"收文编号": "行政上级[2026]1078号", "收文日期": "", "文件标题": "T"})
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_prompt_says_receipt_date_empty_when_disabled(self, mock_post):
+        mock_post.return_value = _stream_response(_content_chunks('{"文件标题": "A"}'))
+        upstream_breaker.reset()
+        fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"},
+                          fields=FIELDS).extract("正文")
+        system_prompt = mock_post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("收文日期一律为空字符串", system_prompt)
+        self.assertNotIn("Date 行", system_prompt)
+
+    @patch("app.services.official_document_extractor.RECEIPT_DATE_ENABLED", True)
     def test_apply_receipt_from_vision(self):
         fields = {"收文编号": "文本模型改写的", "收文日期": "", "文件标题": "T"}
         _apply_receipt_from_vision(fields, {"receipt_no": "行政上级12036]1078号", "receipt_date": "2026-09-17"})

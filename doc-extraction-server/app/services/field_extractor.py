@@ -42,6 +42,10 @@ FIELD_EXTRACTION_TOTAL_BUDGET = float(os.getenv("FIELD_EXTRACTION_TOTAL_BUDGET",
 # 25 页公文样本约 1.2 万字，默认上限下不会被截断。
 FIELD_EXTRACTION_MAX_CHARS = int(os.getenv("FIELD_EXTRACTION_MAX_CHARS", "20000"))
 FIELD_EXTRACTION_TAIL_CHARS = int(os.getenv("FIELD_EXTRACTION_TAIL_CHARS", "4000"))
+# 2026-11-29: 需求样例中没有"收文日期"，暂不识别——字段保留（兼容接口），固定返回空字符串。
+# 原识别来源是首页顶部传真头的 "Date:" 行（传真/系统接收时间），无传真头时易把其他日期误当作收文日期。
+# 需要恢复时设 RECEIPT_DATE_ENABLED=true 即可。
+RECEIPT_DATE_ENABLED = os.getenv("RECEIPT_DATE_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
 AVAILABLE_MODELS = {
@@ -222,13 +226,16 @@ class FieldExtractor:
         # 2026-09-21: 精简 prompt——冗长规则措辞会触发 GLM 超长思考（1.5万+字），
         # 耗尽 max_tokens 导致正文为空；紧凑版实测可正常输出全部字段
         field_names = "、".join(f.name for f in fields)
+        if RECEIPT_DATE_ENABLED:
+            receipt_date_rule = "- 收文日期=【收文登记章识别结果】里的日期（Date 行），有就填，没有则为空；\n"
+        else:
+            receipt_date_rule = "- 收文日期一律为空字符串（暂不识别）；\n"
         system_prompt = f"""从公文中提取字段，输出JSON对象（键为字段名，未提及的字段值为""），只输出JSON不输出其他内容。
 字段：{field_names}
 规则：文件标题取具体事由标题（如"关于XX的通知"），不取"XX大学文件"类版头；编号按原文样式保留标点（〔〕[]【】）；
 - 来文字号=发文机关的文号（标题下方或版头处，如"京气发〔2026〕31号"），正文没有则为空；
 - 收文编号=【收文登记章识别结果】里本校的收文编号那一行（如"行政上级[2026]1078号"），与来文字号是两回事，不要混填；识别结果里有该行就原样填入（哪怕数字可能有误），没有才为空；
-- 收文日期=【收文登记章识别结果】里的日期（Date 行），有就填，没有则为空；
-- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）只用于收文日期，不要拿它填原文日期；
+{receipt_date_rule}- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）不是原文日期，不要拿它填原文日期；
 - 日期输出"2024年3月15日"格式；时间节点=提取正文中出现的**全部日期**（包括落款的成文日期；不包括【收文登记章识别结果】里的日期），只输出日期本身（每个日期都与原文日期同格式，如"2026年12月10日"），不要带任何事项、活动或描述文字；多个日期用全角分号"；"分隔，重复日期只保留一次；文中没有日期则为空；紧急程度取关键词（特急/急件/加急/平件），无明文则为空。"""
 
         if supplemental_content:

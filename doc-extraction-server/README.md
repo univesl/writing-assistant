@@ -89,7 +89,7 @@ doc-extraction-server/
         ├── glm_upstream.py            # GLM 上游公共：reasoning_effort（关思考）、熔断
         ├── request_context.py         # 请求 rid（访问日志与各业务日志串联）
         ├── mineru_service.py          # MinerU 客户端（提交任务→轮询→取 markdown）
-        └── region_ocr.py              # PDF 首页收文章 VLM 识别（收文编号/收文日期），失败自动降级
+        └── region_ocr.py              # PDF 首页收文章 VLM 识别（收文编号），失败自动降级
 ops/
 ├── watchdog.sh                        # 看门狗：会话不在/健康检查连续失败时重启
 ├── daily_report.py                    # 每日巡检报告（只读日志）
@@ -142,8 +142,9 @@ OCR 可调参数：`OCR_TOP_LEFT_REGION`（归一化区域，默认 `0,0,0.85,0.
 
 ## OCR（首页收文章识别，VLM）
 
-PDF 解析时对**首页顶部**做区域识别（收文登记章的 From/To、手写收文编号、Date 收文日期等）。
-MinerU 正文**不包含**收文章区域，收文编号/收文日期只来自这里；按要求收文编号**原样采用视觉识别结果，不做校正**。
+PDF 解析时对**首页顶部**做区域识别（收文登记章的 From/To、手写收文编号等）。
+「收文日期」自 2026-11-29 起**暂不识别**、固定返回空（需求样例中无此字段；原来源是传真头的 `Date:` 行，无传真头时易误识别）。需要时设 `RECEIPT_DATE_ENABLED=true` 恢复。
+MinerU 正文**不包含**收文章区域，收文编号只来自这里；按要求收文编号**原样采用视觉识别结果，不做校正**。
 
 - 引擎：**GLM5.3-Flash 视觉能力**（beflops 平台，与字段提取同体系）；
 - 依赖：只需 PyMuPDF 渲染截图；**无需本地 OCR 模型**；

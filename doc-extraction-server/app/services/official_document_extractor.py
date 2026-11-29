@@ -14,6 +14,7 @@ from .document_processor import (
     is_supported_file,
     parse_document,
 )
+from .field_extractor import RECEIPT_DATE_ENABLED
 from .glm_upstream import now_str
 from .region_ocr import extract_first_page_top_left
 from .request_context import current_request_id
@@ -114,7 +115,8 @@ def _apply_receipt_from_vision(fields: dict, ocr_result: dict) -> None:
     """收文编号/收文日期只认视觉识别：VLM 按固定格式给出时直接采用，避免文本模型二次改写。
 
     - 收文编号：原样采用（识别不准也原样返回，不做任何校正）；
-    - 收文日期：仅做格式统一（2026-09-17 → 2026年9月17日），解析不了则保留文本模型结果；
+    - 收文日期：默认不识别，固定为空（RECEIPT_DATE_ENABLED=false，需求样例中无此字段）；
+      开启时仅做格式统一（2026-09-17 → 2026年9月17日），解析不了则保留文本模型结果；
     - VLM 没按格式输出或输出为空时，不覆盖（保持文本模型基于同一份视觉结果的填写）。
     """
     if not fields:
@@ -122,6 +124,10 @@ def _apply_receipt_from_vision(fields: dict, ocr_result: dict) -> None:
     receipt_no = ocr_result.get("receipt_no")
     if receipt_no and "收文编号" in fields:
         fields["收文编号"] = receipt_no
+    if not RECEIPT_DATE_ENABLED:
+        if "收文日期" in fields:
+            fields["收文日期"] = ""  # 兜底：即使文本模型填了也清空
+        return
     receipt_date = ocr_result.get("receipt_date")
     if receipt_date and "收文日期" in fields:
         m = _DATE_RE.search(receipt_date)
