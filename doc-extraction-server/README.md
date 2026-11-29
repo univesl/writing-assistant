@@ -85,9 +85,16 @@ doc-extraction-server/
         ├── document_processor.py      # 解析分流 + 字符保真（strip_markdown_escapes /
         │                              #   strip_markdown_syntax / flatten_ascii_tables）
         ├── field_extractor.py         # LLM 字段提取：流式调用聚合（UTF-8 显式解码）、
-        │                              #   精简 prompt、429/5xx/超时/空结果重试
+        │                              #   精简 prompt、429/5xx/超时/空结果重试、流内总预算
+        ├── glm_upstream.py            # GLM 上游公共：reasoning_effort（关思考）、熔断
+        ├── request_context.py         # 请求 rid（访问日志与各业务日志串联）
         ├── mineru_service.py          # MinerU 客户端（提交任务→轮询→取 markdown）
-        └── region_ocr.py              # 可选：PDF 首页左上角 OCR（RapidOCR），缺依赖自动降级
+        └── region_ocr.py              # PDF 首页收文章 VLM 识别（收文编号/收文日期），失败自动降级
+ops/
+├── watchdog.sh                        # 看门狗：会话不在/健康检查连续失败时重启
+├── daily_report.py                    # 每日巡检报告（只读日志）
+├── rotate_log.sh                      # 日志按月归档
+└── crontab.txt                        # 以上三项的定时任务
 ```
 
 ### 关键设计点
@@ -131,17 +138,26 @@ curl http://127.0.0.1:8050/api/health   # 验证
 
 默认 `0.0.0.0:8050`；`PYTHON_BIN`/`PORT`/`HOST`/`LOG_FILE` 可在 `.env` 覆盖（默认 `python3` / `8050` / `./doc-extract.log`）。
 
-OCR 可调参数：`OCR_TOP_LEFT_REGION`（归一化区域，默认 `0,0,0.42,0.18`）、`OCR_RENDER_SCALE`（渲染倍率，默认 3）。
+OCR 可调参数：`OCR_TOP_LEFT_REGION`（归一化区域，默认 `0,0,0.85,0.20`）、`OCR_RENDER_SCALE`（渲染倍率，默认 3）。
 
 ## OCR（首页收文章识别，VLM）
 
-PDF 解析时对**首页左上角**做区域识别（收文登记章的 From/To、收文编号、收文日期等），作为字段提取的补充信息。
+PDF 解析时对**首页顶部**做区域识别（收文登记章的 From/To、手写收文编号、Date 收文日期等）。
+MinerU 正文**不包含**收文章区域，收文编号/收文日期只来自这里；按要求收文编号**原样采用视觉识别结果，不做校正**。
 
-- 引擎：**GLM5.3-Flash 视觉能力**（beflops 平台，与字段提取同体系；`chat_template_kwargs.enable_thinking=false` 关思考）；
+- 引擎：**GLM5.3-Flash 视觉能力**（beflops 平台，与字段提取同体系）；
 - 依赖：只需 PyMuPDF 渲染截图；**无需本地 OCR 模型**；
 - 配置：`.env` 中 `VLM_API_URL` / `VLM_API_KEY` / `VLM_MODEL` 必填；
-- 失败自动降级：VLM 不可用时返回空补充（带 1 次重试），不影响主流程；
-- 可调参数：`OCR_TOP_LEFT_REGION`（归一化区域，默认 `0,0,0.42,0.18`）、`OCR_RENDER_SCALE`（渲染倍率，默认 3）
+- 失败自动降级：VLM 不可用时返回空补充（带 1 次重试），不影响主流程；并发上限 `VLM_MAX_CONCURRENCY`（默认 4）；
+- 可调参数：`OCR_TOP_LEFT_REGION`（归一化区域，默认 `0,0,0.85,0.20`）、`OCR_RENDER_SCALE`（渲染倍率，默认 3）
+
+### 关于模型思考（重要）
+
+GLM5.3-Flash 默认会长时间"思考"，思考计入 max_tokens，曾导致空结果、超时（2026-11）。
+实测该网关**忽略** `chat_template_kwargs.enable_thinking=false`、`thinking.type=disabled`、`reasoning_effort=none`，
+只有 **`reasoning_effort: "low"`** 生效（思考由数百~上万 token 降到几十）。由环境变量控制，设为空串即不传：
+`FIELD_EXTRACTION_REASONING_EFFORT`（字段提取，默认 low）、`VLM_REASONING_EFFORT`（收文章识别，默认 low）。
+日志中 `reasoning_tok` 若重新变大（>500），说明平台行为变了，需要重新测试参数。
 
 ---
 
@@ -155,3 +171,28 @@ python -m unittest discover tests -v    # 契约测试为 mock 上游，无需�
 ## 6. 数据说明
 
 **无本地数据留存**：上传文件写入系统临时目录、请求结束即删除；无数据库。仓库中不含任何解析数据文件。
+
+## 7. 运维（A800 现网：screen 部署）
+
+| 事项 | 操作 |
+|------|------|
+| 启动 / 重启 | `./start-screen.sh`（结束并重建 screen 会话 `doc-extract`，中断数秒；p2p 代理会话 `p2p-doc-extract` 不受影响） |
+| 健康检查 | `curl http://127.0.0.1:8050/api/health` |
+| 服务日志 | `~/logs/wa-doc-extract.log`（每月 1 日归档为 `wa-doc-extract-YYYYMM.log.gz`，保留 12 份） |
+| 看门狗日志 | `~/logs/doc-extract-watchdog.log` |
+| 每日巡检报告 | `~/logs/doc-extract-reports/YYYY-MM-DD.txt`（手动：`python ops/daily_report.py --date 2026-11-29`） |
+| 定时任务 | `ops/crontab.txt`；安装：`(crontab -l 2>/dev/null; cat ops/crontab.txt) \| crontab -` |
+| p2p 代理重启脚本 | `~/tools/start-p2p-doc-extract.sh`（含隧道凭据，**不入库**） |
+
+日志行格式（同一请求的各行 `rid` 相同）：
+
+```
+[访问]     时间 POST /api/documents/extractions -> 201 5782ms rid=1f6e5ea0 size=196KB
+[收文章]   时间 rid=1f6e5ea0 attempt=1 http=200 total=0.8s finish=stop reasoning_tok=1 ...
+[字段提取] 时间 rid=1f6e5ea0 attempt=1 http=200 ttfb=0.4s total=1.3s finish=stop reasoning_tok=29 ...
+[提取结果] 时间 rid=1f6e5ea0 type=pdf content_len=1079 filled=9/12 ocr=ok error=None
+[内容检查] 时间 rid=... attempt=1 http=200 total=2.1s text_len=173
+[GLM熔断]  时间 上游连续失败 3 次，暂停调用 30s
+```
+
+排查顺序：先看每日报告 → 按 rid 在服务日志里 grep 整条链路。`finish=length`、`over_budget=1`、`reasoning_tok` 很大都指向上游模型思考失控。

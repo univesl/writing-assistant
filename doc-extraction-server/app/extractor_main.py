@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 from .routers import official_document_extractions as official_document_extractions_router
+from .services.request_context import new_request_id, request_id_var
 
 
 @asynccontextmanager
@@ -47,8 +48,9 @@ app.add_middleware(
 
 app.include_router(official_document_extractions_router.router, prefix="/api")
 
+# 2026-11-29: 改为 async——不占用线程池，业务线程全忙时健康检查仍能及时响应（看门狗依赖它判断存活）
 @app.get("/api/health")
-def health():
+async def health():
     return {
         "status": "ok",
         "service": "official-document-extractor",
@@ -58,16 +60,29 @@ def health():
 
 @app.middleware("http")
 async def log_request_timing(request: Request, call_next):
-    """请求耗时日志：时间 方法 路径 -> 状态码 耗毫秒。仅观测，不影响业务逻辑。"""
+    """请求耗时日志：时间 方法 路径 -> 状态码 耗毫秒 rid 请求体大小。仅观测，不影响业务逻辑。
+
+    rid 与同一请求的 [字段提取]/[收文章]/[内容检查]/[提取结果] 日志一致；
+    健康检查成功不记录（看门狗每 5 分钟探测一次，避免刷屏）。
+    """
+    rid = new_request_id()
+    request_id_var.set(rid)
     start = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    print(
-        f"[访问] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
-        f"{request.method} {request.url.path} -> {response.status_code} {elapsed_ms:.0f}ms",
-        flush=True,
-    )
-    return response
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        if not (request.url.path == "/api/health" and status == 200):
+            size = request.headers.get("content-length")
+            size_text = f" size={int(size) / 1024:.0f}KB" if size and size.isdigit() else ""
+            print(
+                f"[访问] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+                f"{request.method} {request.url.path} -> {status} {elapsed_ms:.0f}ms rid={rid}{size_text}",
+                flush=True,
+            )
 
 
 @app.exception_handler(RequestValidationError)
@@ -84,7 +99,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     # 记录未处理异常堆栈（此前 500 静默无日志，排障困难）
-    print(f"[500] {request.method} {request.url.path} -> {type(exc).__name__}: {exc}", flush=True)
+    print(
+        f"[500] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} rid={request_id_var.get() or '-'} "
+        f"{request.method} {request.url.path} -> {type(exc).__name__}: {exc}",
+        flush=True,
+    )
     _tb.print_exc()
     return JSONResponse(
         status_code=500,

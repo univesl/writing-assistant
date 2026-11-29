@@ -228,5 +228,37 @@ class ReceiptVisionTests(unittest.TestCase):
         self.assertEqual(empty, {})
 
 
+class RequestContextTests(unittest.TestCase):
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        from app.extractor_main import app
+        self.client = TestClient(app)
+
+    def test_health_still_ok(self):
+        r = self.client.get("/api/health")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "ok")
+
+    @patch("app.routers.official_document_extractions.extract_from_base64")
+    def test_request_id_reaches_sync_route(self, mock_extract):
+        from app.services.request_context import current_request_id
+
+        mock_extract.side_effect = lambda **kw: {
+            "filename": "a.txt", "file_type": "text", "content_length": 1,
+            "fields": {"rid": current_request_id()},
+        }
+        import io
+        import re
+        from contextlib import redirect_stdout
+
+        payload = {"filename": "a.txt", "content_base64": "YQ=="}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rid = self.client.post("/api/documents/extractions", json=payload).json()["fields"]["rid"]
+        logged = re.search(r"\[访问\] .* rid=([0-9a-f]{8})", buf.getvalue())
+        self.assertIsNotNone(logged, buf.getvalue())
+        self.assertEqual(rid, logged.group(1))  # 业务代码拿到的 rid 与访问日志一致
+
+
 if __name__ == "__main__":
     unittest.main()

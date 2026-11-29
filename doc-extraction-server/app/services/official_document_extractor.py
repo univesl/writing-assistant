@@ -3,7 +3,6 @@ import os
 import re
 import tempfile
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -15,7 +14,9 @@ from .document_processor import (
     is_supported_file,
     parse_document,
 )
+from .glm_upstream import now_str
 from .region_ocr import extract_first_page_top_left
+from .request_context import current_request_id
 
 
 # 内容检查上游（敏感+不规范+错别字）：2026-11-24 起按指定使用 /quality-check（以 .env 的 ALL_CHECK_URL 为准），
@@ -61,7 +62,7 @@ def extract_from_base64(
             temp_file.write(file_bytes)
             temp_path = Path(temp_file.name)
 
-        request_id = uuid.uuid4().hex[:8]  # 仅用于串联日志
+        request_id = current_request_id()  # 与访问日志同一个 rid，仅用于串联日志
         ocr_result = {"text": "", "confidence": 0.0, "error": "仅对 PDF 启用"}
         if Path(filename).suffix.lower() == ".pdf":
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -78,6 +79,15 @@ def extract_from_base64(
             parsed_content, model_name, ocr_result.get("text", ""), request_id=request_id
         )
         _apply_receipt_from_vision(extracted_fields, ocr_result)
+        # 每次提取一行结果摘要（不含文件名与字段内容），供每日巡检统计成功率
+        filled = sum(1 for v in (extracted_fields or {}).values() if v)
+        print(
+            f"[提取结果] {now_str()} rid={request_id} type={get_file_type(filename)} "
+            f"content_len={len(parsed_content)} filled={filled}/{len(extracted_fields or {})} "
+            f"ocr={'ok' if not ocr_result.get('error') else ('skip' if ocr_result.get('error') == '仅对 PDF 启用' else 'fail')} "
+            f"error={extraction_error}",
+            flush=True,
+        )
 
         result = {
             "filename": filename,
@@ -160,10 +170,14 @@ def call_all_check(text: str) -> dict:
 
     上游偶发 503/超时（模型繁忙），带 3 次退避重试；仍失败抛 DocumentGuardError。
     """
+    # 2026-11-29: 仅补日志（每次尝试一行），重试与返回逻辑保持不变
+    rid = current_request_id()
     last_error: str | None = None
     for attempt in range(1, 4):
+        t0 = time.monotonic()
         try:
             response = requests.post(ALL_CHECK_URL, json={"text": text}, timeout=ALL_CHECK_TIMEOUT)
+            _log_check(rid, attempt, f"http={response.status_code}", t0, len(text))
             if response.status_code == 200:
                 return response.json()
             last_error = f"内容检查服务返回 {response.status_code}"
@@ -172,16 +186,26 @@ def call_all_check(text: str) -> dict:
                 continue
             raise DocumentGuardError(last_error)
         except requests.exceptions.Timeout:
+            _log_check(rid, attempt, "Timeout", t0, len(text))
             last_error = "内容检查服务超时"
             if attempt < 3:
                 time.sleep(3 * attempt)
                 continue
         except requests.exceptions.RequestException as exc:
+            _log_check(rid, attempt, type(exc).__name__, t0, len(text))
             last_error = "内容检查服务暂时不可用"
             if attempt < 3:
                 time.sleep(3 * attempt)
                 continue
     raise DocumentGuardError(last_error or "内容检查服务暂时不可用")
+
+
+def _log_check(rid: str, attempt: int, outcome: str, t0: float, text_len: int) -> None:
+    print(
+        f"[内容检查] {now_str()} rid={rid} attempt={attempt} {outcome} "
+        f"total={time.monotonic() - t0:.1f}s text_len={text_len}",
+        flush=True,
+    )
 
 
 def review_text(text: str) -> dict:

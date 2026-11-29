@@ -162,18 +162,23 @@ def parse_document(file_path: Path) -> Optional[str]:
         elif file_extension == '.docx':
             import subprocess
             md_temp_path = str(file_path) + '.txt'
-            result = subprocess.run(
-                ['pandoc', '-f', 'docx', '-t', 'plain', '--wrap=none', '-o', md_temp_path, str(file_path)],
-                capture_output=True,
-                text=True,
-                timeout=180
-            )
-            if result.returncode == 0 and os.path.exists(md_temp_path):
-                with open(md_temp_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                os.unlink(md_temp_path)
-                return flatten_ascii_tables(content)
-            return None
+            try:
+                result = subprocess.run(
+                    ['pandoc', '-f', 'docx', '-t', 'plain', '--wrap=none', '-o', md_temp_path, str(file_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=180
+                )
+                if result.returncode == 0 and os.path.exists(md_temp_path):
+                    with open(md_temp_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                    return flatten_ascii_tables(content)
+                print(f"[ERROR] pandoc 转换失败(code={result.returncode}): {result.stderr.strip()[:200]}", flush=True)
+                return None
+            finally:
+                # 2026-11-29: 失败/超时时也清理中间文件（此前只在成功时删除）
+                if os.path.exists(md_temp_path):
+                    os.unlink(md_temp_path)
         elif file_extension in {'.md', '.txt'}:
             with open(file_path, 'rb') as f:
                 return decode_uploaded_text(f.read())
