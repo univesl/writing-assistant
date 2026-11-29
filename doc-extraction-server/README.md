@@ -178,10 +178,10 @@ python -m unittest discover tests -v    # 契约测试为 mock 上游，无需�
 |------|------|
 | 启动 / 重启 | `./start-screen.sh`（结束并重建 screen 会话 `doc-extract`，中断数秒；p2p 代理会话 `p2p-doc-extract` 不受影响） |
 | 健康检查 | `curl http://127.0.0.1:8050/api/health` |
-| 服务日志 | `~/logs/wa-doc-extract.log`（每月 1 日归档为 `wa-doc-extract-YYYYMM.log.gz`，保留 12 份） |
+| 服务日志 | `~/logs/wa-doc-extract.log`（约 200K/月；需要时手动 `ops/rotate_log.sh` 归档） |
 | 看门狗日志 | `~/logs/doc-extract-watchdog.log` |
 | 每日巡检报告 | `~/logs/doc-extract-reports/YYYY-MM-DD.txt`（手动：`python ops/daily_report.py --date 2026-11-29`） |
-| 定时任务 | `ops/crontab.txt`；安装：`(crontab -l 2>/dev/null; cat ops/crontab.txt) \| crontab -` |
+| 定时任务 | 线上已装：看门狗（每 5 分钟 + 开机 @reboot）。每日报告、日志归档为可选未安装，见 `ops/crontab.txt`（可手动运行） |
 | p2p 代理重启脚本 | `~/tools/start-p2p-doc-extract.sh`（含隧道凭据，**不入库**） |
 
 日志行格式（同一请求的各行 `rid` 相同）：

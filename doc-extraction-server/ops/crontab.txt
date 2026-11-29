@@ -1,8 +1,10 @@
-# doc-extraction 运维定时任务（用户 liubin 的 crontab，安装: 见 README「运维」一节）
+# doc-extraction 运维定时任务（用户 liubin 的 crontab）。2026-11-29 线上只安装了看门狗两行，另两项按需取消注释
 # BEGIN doc-extraction
 SHELL=/bin/bash
 @reboot sleep 60 && /home/liubin/writing-assistant/doc-extraction-server/ops/watchdog.sh
 */5 * * * * /home/liubin/writing-assistant/doc-extraction-server/ops/watchdog.sh
-10 7 * * * /home/liubin/miniconda3/envs/writing-kng/bin/python /home/liubin/writing-assistant/doc-extraction-server/ops/daily_report.py > /dev/null 2>&1
-5 0 1 * * /home/liubin/writing-assistant/doc-extraction-server/ops/rotate_log.sh >> /home/liubin/logs/doc-extract-watchdog.log 2>&1
+# [可选，未安装] 每日巡检报告
+# 10 7 * * * /home/liubin/miniconda3/envs/writing-kng/bin/python /home/liubin/writing-assistant/doc-extraction-server/ops/daily_report.py > /dev/null 2>&1
+# [可选，未安装] 日志按月归档
+# 5 0 1 * * /home/liubin/writing-assistant/doc-extraction-server/ops/rotate_log.sh >> /home/liubin/logs/doc-extract-watchdog.log 2>&1
 # END doc-extraction
