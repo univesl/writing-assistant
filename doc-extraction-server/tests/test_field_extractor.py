@@ -236,9 +236,18 @@ class ReceiptVisionTests(unittest.TestCase):
         _apply_receipt_from_vision(fields, {"receipt_no": "行政上级12036]1078号", "receipt_date": "2026-09-17"})
         self.assertEqual(fields, {"收文编号": "行政上级12036]1078号", "收文日期": "2026年9月17日", "文件标题": "T"})
 
+        # VLM 有识别文本但没按固定格式输出：保留文本模型基于该文本的填写
         fields = {"收文编号": "保留", "收文日期": "保留"}
-        _apply_receipt_from_vision(fields, {"receipt_no": None, "receipt_date": "看不清"})
+        _apply_receipt_from_vision(fields, {"text": "行政上级[2026]1078号", "receipt_no": None, "receipt_date": "看不清"})
         self.assertEqual(fields, {"收文编号": "保留", "收文日期": "保留"})
+
+        # 防编造：VLM 明确表示没有收文编号 → 置空；完全没有视觉文本（非 PDF / 识别失败）→ 置空
+        fields = {"收文编号": "模型照抄的样例", "收文日期": ""}
+        _apply_receipt_from_vision(fields, {"text": "北京航空航天大学文件", "receipt_no": "", "receipt_date": ""})
+        self.assertEqual(fields["收文编号"], "")
+        fields = {"收文编号": "模型照抄的样例", "收文日期": ""}
+        _apply_receipt_from_vision(fields, {"text": "", "receipt_no": None, "error": "仅对 PDF 启用"})
+        self.assertEqual(fields["收文编号"], "")
 
         empty = {}
         _apply_receipt_from_vision(empty, {"receipt_no": "X"})

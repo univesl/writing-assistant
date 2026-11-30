@@ -118,13 +118,18 @@ def _apply_receipt_from_vision(fields: dict, ocr_result: dict) -> None:
     - 收文编号：原样采用（识别不准也原样返回，不做任何校正）；
     - 收文日期：默认不识别，固定为空（RECEIPT_DATE_ENABLED=false，需求样例中无此字段）；
       开启时仅做格式统一（2026-09-17 → 2026年9月17日），解析不了则保留文本模型结果；
-    - VLM 没按格式输出或输出为空时，不覆盖（保持文本模型基于同一份视觉结果的填写）。
+    - 收文编号防编造（2026-11-30，实测模型会照抄提示词样例）：VLM 明确给出空行 → 置空；
+      完全没有视觉识别文本（非 PDF，或视觉识别失败）→ 置空；
+      只有 VLM 有识别文本但没按固定格式输出时，才保留文本模型基于该识别文本的填写。
     """
     if not fields:
         return
     receipt_no = ocr_result.get("receipt_no")
-    if receipt_no and "收文编号" in fields:
-        fields["收文编号"] = receipt_no
+    if "收文编号" in fields:
+        if receipt_no is not None:
+            fields["收文编号"] = receipt_no
+        elif not (ocr_result.get("text") or "").strip():
+            fields["收文编号"] = ""
     if not RECEIPT_DATE_ENABLED:
         if "收文日期" in fields:
             fields["收文日期"] = ""  # 兜底：即使文本模型填了也清空
