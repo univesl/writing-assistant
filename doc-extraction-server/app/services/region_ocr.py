@@ -44,6 +44,9 @@ _VLM_QUEUE_WAIT_S = float(os.getenv("VLM_QUEUE_WAIT_S", "30"))
 # 首页顶部截图的深色像素占比低于此值视为空白（实测：空白页为 0，有文字的在 1.7% 以上）
 OCR_MIN_INK_RATIO = float(os.getenv("OCR_MIN_INK_RATIO", "0.001"))
 _DARK_BYTES = bytes(range(160))
+# 视觉识别的采样温度：首次 0（结果稳定可复现），失败重试时用 VLM_RETRY_TEMPERATURE
+VLM_TEMPERATURE = float(os.getenv("VLM_TEMPERATURE", "0"))
+VLM_RETRY_TEMPERATURE = float(os.getenv("VLM_RETRY_TEMPERATURE", "0.3"))
 
 _PROMPT = (
     "这是公文首页顶部的收文登记章区域截图。请识别图中所有文字"
@@ -160,11 +163,16 @@ def _recognize(pdf_path: Path, request_id: str) -> dict:
         "max_tokens": 16000,
         "chat_template_kwargs": {"enable_thinking": False},
         **reasoning_extras("VLM_REASONING_EFFORT"),
+        # 2026-12-01: 此前没传温度，用的是平台默认值（带随机性）——同一张图的手写年份时对时错
+        # （2026 被抽成 2025/2005/2056）。实测温度 0 下 4 种条件各 10 次全部一致且正确。
+        "temperature": VLM_TEMPERATURE,
     }
     headers = {"Authorization": f"Bearer {VLM_API_KEY}"}
 
     last_err = None
     for attempt in range(1, 3):  # 网关偶发 400/超时/空结果，重试一次
+        # 温度 0 下原样重试只会得到同样的结果，所以重试那次给一点随机性
+        payload["temperature"] = VLM_TEMPERATURE if attempt == 1 else max(VLM_TEMPERATURE, VLM_RETRY_TEMPERATURE)
         if not upstream_breaker.allow():
             last_err = "上游熔断中"
             print(f"[收文章] {now_str()} rid={request_id} 上游熔断中，跳过视觉识别", flush=True)

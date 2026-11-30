@@ -216,6 +216,20 @@ class ReceiptVisionTests(unittest.TestCase):
         self.assertIsNone(result["error"])
         self.assertEqual(result["receipt_no"], "行政上级1078号")
         self.assertEqual(mock_post.call_args.kwargs["json"]["reasoning_effort"], "low")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["temperature"], 0)   # 首次调用温度 0，结果可复现
+
+    @patch("app.services.region_ocr.requests.post")
+    def test_vision_retry_uses_nonzero_temperature(self, mock_post):
+        temps = []
+
+        def fake_post(*args, **kwargs):
+            temps.append(kwargs["json"]["temperature"])
+            return self._vlm_response("" if len(temps) == 1 else "收文编号：信件[2026]100号")
+
+        mock_post.side_effect = fake_post
+        result = region_ocr.extract_first_page_top_left("x.pdf")
+        self.assertEqual(temps, [0, 0.3])   # 温度 0 原样重试没有意义，重试给一点随机性
+        self.assertEqual(result["receipt_no"], "信件[2026]100号")
 
     @patch("app.services.region_ocr.requests.post")
     def test_vision_empty_content_is_retried_then_fails(self, mock_post):
