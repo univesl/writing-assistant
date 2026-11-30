@@ -9,7 +9,7 @@ import requests
 from app.services import field_extractor as fe
 from app.services import region_ocr
 from app.services.glm_upstream import CircuitBreaker, upstream_breaker
-from app.services.official_document_extractor import _apply_receipt_from_vision, _fill_receipt_parts, split_receipt_no
+from app.services.official_document_extractor import _apply_receipt_from_vision, _fill_receipt_parts, normalize_receipt_no, split_receipt_no
 
 
 def _sse(*objs, done=True):
@@ -172,13 +172,25 @@ class ReceiptVisionTests(unittest.TestCase):
             p = patch.object(region_ocr, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for target in ("app.services.region_ocr._render_top_left_png", "app.services.region_ocr.time.sleep"):
-            p = patch(target, return_value=b"png")
-            p.start()
-            self.addCleanup(p.stop)
+        self.render = patch("app.services.region_ocr._render_top_left", return_value=(b"png", 0.05))
+        self.render.start()
+        self.addCleanup(self.render.stop)
+        p = patch("app.services.region_ocr.time.sleep")
+        p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         upstream_breaker.reset()
+
+    @patch("app.services.region_ocr.requests.post")
+    def test_blank_crop_skips_model_and_returns_empty_receipt(self, mock_post):
+        self.render.stop()
+        with patch("app.services.region_ocr._render_top_left", return_value=(b"png", 0.0)):
+            result = region_ocr.extract_first_page_top_left("x.pdf", request_id="t")
+        self.render.start()
+        mock_post.assert_not_called()
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["receipt_no"], "")   # 明确为空 → 上层把收文编号置空
 
     def test_parse_receipt_lines(self):
         text = "From: To:北京航空航天大学办公室\nDate:2026-09-17 Time:15:18:43\n行政上级[2026]1078号\n收文编号：行政上级[2026]1078号\n收文日期: 2026-09-17"
@@ -279,6 +291,19 @@ class ReceiptSplitAndDeadlineTests(unittest.TestCase):
         empty = {}
         _fill_receipt_parts(empty)
         self.assertEqual(empty, {})
+
+    def test_brackets_normalized_to_square(self):
+        for raw in ["行政上级(2026)1078号", "行政上级（2026）1078号", "行政上级〔2026〕1078号", "行政上级【2026】1078号",
+                    "行政上级{2026}1078号", "行政上级［2026］1078号", "行政上级 [2026] 1078号", "行政上级[2026]1078号"]:
+            self.assertEqual(normalize_receipt_no(raw), "行政上级[2026]1078号", raw)
+        # 只改括号形状：认丢的括号、认错的数字不做推断
+        self.assertEqual(normalize_receipt_no("行政上级12036]1078号"), "行政上级12036]1078号")
+        self.assertEqual(normalize_receipt_no(""), "")
+        self.assertEqual(normalize_receipt_no(None), "")
+        fields = {"收文编号": "信件（2026）100号", "收文类别": "", "收文序号": ""}
+        _fill_receipt_parts(fields)
+        self.assertEqual(fields, {"收文编号": "信件[2026]100号", "收文类别": "信件", "收文序号": "[2026]100号"})
+        self.assertEqual(fields["收文类别"] + fields["收文序号"], fields["收文编号"])
 
     @patch("app.services.field_extractor.requests.post")
     def test_derived_fields_not_sent_to_model_and_order_kept(self, mock_post):

@@ -41,6 +41,10 @@ VLM_TIMEOUT = float(os.getenv("VLM_TIMEOUT", "60"))
 _VLM_SEMAPHORE = threading.BoundedSemaphore(int(os.getenv("VLM_MAX_CONCURRENCY", "4")))
 _VLM_QUEUE_WAIT_S = float(os.getenv("VLM_QUEUE_WAIT_S", "30"))
 
+# 首页顶部截图的深色像素占比低于此值视为空白（实测：空白页为 0，有文字的在 1.7% 以上）
+OCR_MIN_INK_RATIO = float(os.getenv("OCR_MIN_INK_RATIO", "0.001"))
+_DARK_BYTES = bytes(range(160))
+
 _PROMPT = (
     "这是公文首页顶部的收文登记章区域截图。请识别图中所有文字"
     "（如收文机关From、收文单位To、收文日期 Date 及时间 Time、条码号、收文编号/字号等），"
@@ -50,7 +54,9 @@ _PROMPT = (
     "全部文字输出完后，最后再另起两行，严格按下面格式输出（图中没有就在冒号后留空）：\n"
     # 2026-11-30: 这里不能写真实样例——无收文章的文件上，模型（Qwen 实测）会把样例原样抄成收文编号
     "收文编号：图中手写或盖印的本校收文编号，按看到的字形原样抄写，只抄编号所在的那一行。"
-    "它的样式是「类别文字＋方括号年份＋序号＋号」，年份外的括号一般是方括号[]；它不是版头下方的发文字号。"
+    "它的样式固定是「类别文字＋[四位年份]＋序号＋号」：年份是四位数字，前后各有一个方括号，只会是方括号[ ]，"
+    "不会是圆括号或其他括号。手写的方括号很容易被看成数字1、竖线、圆括号或花括号——"
+    "类别文字后面紧跟的、以及四位年份后面紧跟的这类笔画，都按方括号[ 和 ]输出。它不是版头下方的发文字号。"
     "图中没有这样的手写或盖印编号时，冒号后必须留空，不得编造，也不得填写发文字号\n"
     "收文日期：Date 后面的日期，原样抄写；图中没有 Date 就留空"
 )
@@ -61,7 +67,12 @@ _EMPTY_MARKERS = {"", "无", "空", "（空）", "(空)", "留空", "无收文�
 
 
 def _render_top_left_png(pdf_path: Path) -> bytes:
-    """渲染首页左上角区域为彩色 PNG（与旧 RapidOCR 版同区域参数）。"""
+    """渲染首页顶部区域为彩色 PNG。"""
+    return _render_top_left(pdf_path)[0]
+
+
+def _render_top_left(pdf_path: Path) -> tuple[bytes, float]:
+    """渲染首页顶部区域，返回 (PNG, 墨迹占比)。墨迹占比 = 深色像素比例，用于识别空白截图。"""
     import fitz
 
     document = fitz.open(str(pdf_path))
@@ -74,7 +85,10 @@ def _render_top_left_png(pdf_path: Path) -> bytes:
     clip = fitz.Rect(rect.width * left, rect.height * top, rect.width * right, rect.height * bottom)
     scale = OCR_RENDER_SCALE
     pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, clip=clip)
-    return pixmap.tobytes("png")
+    # 取绿色通道：黑字和红章在绿色通道里都是深色；在 C 层计数，不逐像素循环
+    green = pixmap.samples[1::pixmap.n]
+    ink_ratio = (len(green) - len(green.translate(None, _DARK_BYTES))) / max(len(green), 1)
+    return pixmap.tobytes("png"), ink_ratio
 
 
 def parse_receipt_lines(text: str) -> dict:
@@ -126,7 +140,11 @@ def extract_first_page_top_left(pdf_path: Path, request_id: str = "-") -> dict:
 
 
 def _recognize(pdf_path: Path, request_id: str) -> dict:
-    png = _render_top_left_png(pdf_path)
+    png, ink_ratio = _render_top_left(pdf_path)
+    if ink_ratio < OCR_MIN_INK_RATIO:
+        # 空白截图不送模型：实测模型对着空白图会凭空编出收文编号甚至整段抬头
+        print(f"[收文章] {now_str()} rid={request_id} 首页顶部为空白（墨迹占比 {ink_ratio:.4%}），不做视觉识别", flush=True)
+        return {"text": "", "confidence": 1.0, "error": None, "receipt_no": "", "receipt_date": ""}
     b64 = base64.b64encode(png).decode()
     payload = {
         "model": VLM_MODEL,

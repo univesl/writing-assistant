@@ -161,11 +161,29 @@ def split_receipt_no(receipt_no: str) -> tuple[str, str]:
     return m.group(1).strip(), m.group(2).strip()
 
 
+_BRACKET_MAP = str.maketrans({
+    **{c: "[" for c in "(（〔【［{｛〈<《「『"},
+    **{c: "]" for c in ")）〕】］}｝〉>》」』"},
+})
+
+
+def normalize_receipt_no(receipt_no: str) -> str:
+    """收文编号的括号统一为半角方括号、去掉空白（2026-11-30）。
+
+    收文章上手写的年份括号只有方括号，模型抄写时形状不一（[2026] / (2026) / 〔2026〕）。
+    只改括号形状和空白，不动任何文字与数字；括号被认丢或认成数字的情况不在这里修（不做推断）。
+    """
+    return re.sub(r"\s+", "", (receipt_no or "")).translate(_BRACKET_MAP)
+
+
 def _fill_receipt_parts(fields: dict) -> None:
-    """由最终的收文编号填充派生字段 收文类别 / 收文序号（收文编号本身保持不变）。"""
-    if not fields or "收文类别" not in fields or "收文序号" not in fields:
+    """统一收文编号的括号形状，并由它填充派生字段 收文类别 / 收文序号。"""
+    if not fields or "收文编号" not in fields:
         return
-    fields["收文类别"], fields["收文序号"] = split_receipt_no(fields.get("收文编号", ""))
+    fields["收文编号"] = normalize_receipt_no(fields.get("收文编号", ""))
+    if "收文类别" not in fields or "收文序号" not in fields:
+        return
+    fields["收文类别"], fields["收文序号"] = split_receipt_no(fields["收文编号"])
 
 
 def guard_file_from_base64(filename: str, content_base64: str) -> dict:
