@@ -110,20 +110,49 @@ ops/
 
 ---
 
-## 3. Docker 部署（推荐，跟随宿主机 /opt 惯例）
+## 3. Docker 部署（推荐；新服务器 10.212.84.148 现网用法）
 
-宿主机要求：Docker ≥ 20 + Compose v2（镜像源已配 docker.1ms.run 更佳）。
+宿主机要求：Docker ≥ 20 + Compose v2。目录 `/root/doc-extraction`（做法同该机 `/root/rerank`）。
 
 ```bash
-mkdir -p /opt/doc-extraction && cd /opt/doc-extraction
-# 放入本目录代码（Dockerfile、docker-compose.yml、app/、requirements.txt）
-cp .env.example .env   # 填写配置（同下节）
-docker compose up -d --build
-docker logs -f doc-extraction    # 看到 Uvicorn running 即成功
+cd /root/doc-extraction
+# 目录内容：Dockerfile、docker-compose.yml、requirements.txt、app/、deploy/、.env（权限 600）
+docker compose up -d --build doc-extraction
+docker logs -f doc-extraction            # 看到 Uvicorn running 即成功
 curl http://127.0.0.1:8050/api/health
 ```
 
-要点：`.env` 由 compose 注入（镜像不含密钥）；容器仅绑定回环 8050，外部经反代/隧道暴露；日志用 `docker logs`（应用内置每请求的时间/耗时记录）；`restart: unless-stopped` 开机自启。
+要点：
+- `.env` 由 compose 注入（镜像不含密钥）；`PYTHON_BIN`、`LOG_FILE` 两项在容器里无效，不用写。
+- 容器仅绑定回环 8050，外部经 p2p 隧道访问。
+- 日志用 `docker logs doc-extraction`，由 Docker 自动轮转（daemon 配置 50m×3），无需日志归档脚本。
+- 进程崩溃或机器重启由 `restart: unless-stopped` 自动拉起，无需 `ops/watchdog.sh`（那是 A800 screen 部署用的）。
+- 基础镜像、apt/pip 源可用构建参数覆盖：`--build-arg BASE_IMAGE=… APT_MIRROR=… PIP_INDEX_URL=…`。
+
+### 对外隧道（p2p-proxy）与入口切换
+
+对外地址 `https://85af8f.xhang.buaa.edu.cn:52811` 由 `p2p-proxy` 提供。**同一个 clientId 同一时间只能在一台机器上运行**。
+二进制 `deploy/p2p/p2p-proxy` 和凭据 `.env.p2p`（`P2P_CLIENT_ID`、`P2P_MACHINE_CODE`，权限 600）不入库，部署时单独拷贝。
+
+```bash
+# 切到本机：先停旧机器上的代理（及其看门狗），再执行
+docker compose --profile tunnel up -d --build p2p-proxy
+curl -sk https://85af8f.xhang.buaa.edu.cn:52811/api/health
+
+# 切回旧机器（回滚）：
+docker compose --profile tunnel stop p2p-proxy     # 然后在旧机器上启动它的代理
+```
+
+注意：`p2p-proxy` 与 `doc-extraction` 共用网络命名空间。**重建 `doc-extraction` 容器后要顺带重启代理**：
+`docker compose --profile tunnel up -d --build`（两个一起），或 `docker restart doc-extraction-p2p`。
+
+### 更新代码
+
+```bash
+# 在代码仓库所在机器上打包指定版本，传到本机 /root/doc-extraction 后：
+docker compose --profile tunnel up -d --build      # 未启用隧道时去掉 --profile tunnel
+cat VERSION                                         # 当前部署的提交号
+```
 
 ## 4. 直接部署（venv，不用 Docker 时）
 

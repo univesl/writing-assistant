@@ -1,9 +1,13 @@
 # ============================================================
-# doc-extraction 公文解析服务
+# doc-extraction 公文解析服务（Docker Compose 部署）
 #
-# 部署惯例与 /opt/app 相同：目录内 docker-compose.yml + .env 注入配置，
-# restart: unless-stopped，自带 healthcheck。
-# 日志走 docker logs（应用内置 [访问] 时间/耗时中间件，无需文件挂载）。
+# 现网：10.212.84.148 的 /root/doc-extraction（做法同该机 /root/rerank：
+# 目录内 compose + .env，restart: unless-stopped，自带 healthcheck，日志走 docker logs）。
+#
+#   docker compose up -d --build doc-extraction      # 只起服务（仅本机 127.0.0.1:8050 可访问）
+#   docker compose --profile tunnel up -d p2p-proxy  # 再起对外隧道（切换入口时才执行）
+#
+# 部署、切换、回滚步骤见 README「新服务器部署」一节。
 # ============================================================
 
 services:
@@ -11,19 +15,45 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: doc-extraction:latest
+    image: local/doc-extraction:latest
     container_name: doc-extraction
     env_file: .env
+    environment:
+      # 时区与宿主机一致（应用日志时间戳按东八区）
+      TZ: Asia/Shanghai
     ports:
-      # 仅绑定回环：外部经反向代理/隧道访问，不直接暴露
+      # 仅绑定回环：外部经 p2p 隧道访问，不直接暴露
       - "127.0.0.1:8050:8050"
     restart: unless-stopped
+    # 服务本身很轻（I/O 为主），限制内存只为保护同机的其他服务
+    mem_limit: 2g
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8050/api/health', timeout=5)\""]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 15s
-    # 时区与宿主机一致（应用日志时间戳按东八区）
-    environment:
-      TZ: Asia/Shanghai
+
+  # 对外隧道（https://85af8f.xhang.buaa.edu.cn:52811 → 本服务）。
+  # 同一个 clientId 同一时间只能在一台机器上运行：启动前必须先停掉旧机器（A800）上的代理。
+  # 与 doc-extraction 共用网络命名空间，所以目标地址仍是 127.0.0.1:8050（与 A800 上的用法完全一致）。
+  # 二进制 deploy/p2p/p2p-proxy 与凭据 .env.p2p 均不入库，部署时单独拷贝。
+  p2p-proxy:
+    profiles: ["tunnel"]
+    build:
+      context: ./deploy/p2p
+    image: local/doc-extraction-p2p:latest
+    container_name: doc-extraction-p2p
+    env_file: .env.p2p
+    network_mode: "service:doc-extraction"
+    depends_on:
+      doc-extraction:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        # 代理日志是 debug 级，量大且无排障价值，单独压小
+        max-size: "5m"
+        max-file: "2"

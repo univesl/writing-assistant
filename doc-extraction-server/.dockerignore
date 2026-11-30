@@ -1,0 +1,16 @@
+# 构建上下文只需要 requirements.txt 和 app/；密钥与隧道程序绝不进镜像
+.env
+.env.*
+!.env.example
+deploy/p2p/p2p-proxy
+tests/
+ops/
+upload/
+uploads/
+venv/
+**/__pycache__/
+*.pyc
+*.log
+*.md
+*.pdf
+.git
