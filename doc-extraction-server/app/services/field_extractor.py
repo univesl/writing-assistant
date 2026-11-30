@@ -42,6 +42,9 @@ FIELD_EXTRACTION_TOTAL_BUDGET = float(os.getenv("FIELD_EXTRACTION_TOTAL_BUDGET",
 # 25 页公文样本约 1.2 万字，默认上限下不会被截断。
 FIELD_EXTRACTION_MAX_CHARS = int(os.getenv("FIELD_EXTRACTION_MAX_CHARS", "20000"))
 FIELD_EXTRACTION_TAIL_CHARS = int(os.getenv("FIELD_EXTRACTION_TAIL_CHARS", "4000"))
+# 本单位名称：时间节点只取"与本单位相关"的那一个，需要告诉模型本单位是谁
+OWN_UNIT_NAME = os.getenv("OWN_UNIT_NAME", "北京航空航天大学").strip() or "北京航空航天大学"
+OWN_UNIT_ALIASES = os.getenv("OWN_UNIT_ALIASES", "北航、我校、本校").strip()
 # 2026-11-29: 需求样例中没有"收文日期"，暂不识别——字段保留（兼容接口），固定返回空字符串。
 # 原识别来源是首页顶部传真头的 "Date:" 行（传真/系统接收时间），无传真头时易把其他日期误当作收文日期。
 # 需要恢复时设 RECEIPT_DATE_ENABLED=true 即可。
@@ -65,9 +68,11 @@ class FieldDef:
     field_type: str = "text"
     rule_extractable: bool = True
     patterns: List[str] = field(default_factory=list)
+    # derived=True：不交给模型提取，由代码从其他字段推导（如收文编号拆分出的两段）
+    derived: bool = False
 
 
-# 标准字段配置（11个字段）
+# 标准字段配置（12 个模型提取字段 + 2 个由收文编号拆分出的派生字段）
 DEFAULT_FIELDS = [
     FieldDef("文件标题", "文档的标题名称", "text", True, [
         r'#\s*([^\n]+)',
@@ -81,6 +86,9 @@ DEFAULT_FIELDS = [
         r'([\u4e00-\u9fa5]+[字发][〔\[]\d{4}[〕\]]\s*\d+\s*号)',
     ]),
     FieldDef("收文编号", "本校收文登记章上的收文编号（首页左上角，如'行政上级〔2026〕1078号'），来自收文章识别结果", "text", False),
+    # 2026-12-01: 收文编号拆成两段单独返回（前端分两个框展示）；由代码拆分，不经过模型
+    FieldDef("收文类别", "收文编号的类别部分（年份括号之前的文字，如'行政上级'、'信件'）", "text", False, derived=True),
+    FieldDef("收文序号", "收文编号去掉类别后的剩余部分（如'[2026]1078号'）", "text", False, derived=True),
     FieldDef("原文日期", "文档原始日期", "date", True, [
         r'(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日',
         r'(\d{4}-\d{2}-\d{2})',
@@ -89,7 +97,7 @@ DEFAULT_FIELDS = [
         r'紧急程度[：:]\s*(急件|特急|加急|平件)',
     ]),
     FieldDef("阅文/办文", "文档处理类型", "select", False),
-    FieldDef("时间节点", "文档中提及的关键时间节点，包括但不限于：截止日期、完成时限、上报期限、会议时间、执行期限等。提取时应包含具体日期/时间和对应的事项要求，例如'3月15日前完成报送'、'请于2024年5月1日前提交'等。如有多个时间节点，请分条列出。", "text", False),
+    FieldDef("时间节点", "正文中对本单位提出时间要求的节点，只取一个：与本单位最相关、且最先到来的日期（只输出日期本身）", "text", False),
     FieldDef("收文日期", "收到文档的日期", "date", False),
     FieldDef("关联文件", "相关关联文件", "text", False),
     FieldDef("备注", "备注说明", "text", False),
@@ -153,16 +161,12 @@ class FieldExtractor:
         """
         self.last_error = None  # 最近一次失败原因（成功为 None），供上层区分故障类型
         self.request_id = request_id
-        # 全部使用 LLM 提取
-        llm_results = self._extract_by_llm(content, self.fields, supplemental_content)
+        # 模型只提取非派生字段；派生字段（收文类别/收文序号）先占位为空，由上层从收文编号拆分填入
+        llm_fields = [f for f in self.fields if not f.derived]
+        llm_results = self._extract_by_llm(content, llm_fields, supplemental_content)
 
-        # 确保所有字段都有值（找不到的填空字符串）
-        final_results = llm_results.copy()
-        for field in self.fields:
-            if field.name not in final_results:
-                final_results[field.name] = ""
-
-        return final_results
+        # 按字段定义的顺序输出，确保所有字段都有值（找不到的填空字符串）
+        return {f.name: llm_results.get(f.name, "") for f in self.fields}
 
     def extract_from_file(self, file_path: Path) -> Dict[str, str]:
         """从 Markdown 文件提取字段"""
@@ -236,7 +240,8 @@ class FieldExtractor:
 - 来文字号=发文机关的文号（标题下方或版头处，如"京气发〔2026〕31号"），正文没有则为空；
 - 收文编号=【收文登记章识别结果】里本校的收文编号那一行（如"行政上级[2026]1078号"），与来文字号是两回事，不要混填；识别结果里有该行就原样填入（哪怕数字可能有误），没有才为空；
 {receipt_date_rule}- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）不是原文日期，不要拿它填原文日期；
-- 日期输出"2024年3月15日"格式；时间节点=提取正文中出现的**全部日期**（包括落款的成文日期；不包括【收文登记章识别结果】里的日期），只输出日期本身（每个日期都与原文日期同格式，如"2026年12月10日"），不要带任何事项、活动或描述文字；多个日期用全角分号"；"分隔，重复日期只保留一次；文中没有日期则为空；紧急程度取关键词（特急/急件/加急/平件），无明文则为空。"""
+- 日期输出"2024年3月15日"格式；紧急程度取关键词（特急/急件/加急/平件），无明文则为空；
+- 时间节点=**只输出一个日期**：正文中要求本单位在某个时间前（或某个时间）做某事的节点，如报送/报名/反馈/提交的截止日期、会议或培训的举办日期、报到日期、办理时限。本单位指{OWN_UNIT_NAME}（{OWN_UNIT_ALIASES}），正文中"各高校""各高等学校""各有关高校""各单位""各有关单位""各学院""各部门"等包含本单位的称呼也算本单位；只针对其他特定单位或其他地区的日期不算。符合条件的日期有多个时，取其中时间最早（最先到来）的那一个；日期是一个区间时取起始日；原文省略年份的按成文日期所在年份补全。落款的成文日期、引用其他文件的日期、背景叙述中的日期、【收文登记章识别结果】里的日期都不算。没有符合条件的日期则为空。只输出日期本身，不带任何事项或说明文字。"""
 
         if supplemental_content:
             supplemental_prompt = f"\n\n【收文登记章识别结果】（首页左上角，含本校收文编号、收文日期等）\n{supplemental_content[:3000]}\n"

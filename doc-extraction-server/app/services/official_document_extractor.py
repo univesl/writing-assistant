@@ -80,6 +80,7 @@ def extract_from_base64(
             parsed_content, model_name, ocr_result.get("text", ""), request_id=request_id
         )
         _apply_receipt_from_vision(extracted_fields, ocr_result)
+        _fill_receipt_parts(extracted_fields)
         # 每次提取一行结果摘要（不含文件名与字段内容），供每日巡检统计成功率
         filled = sum(1 for v in (extracted_fields or {}).values() if v)
         print(
@@ -134,6 +135,32 @@ def _apply_receipt_from_vision(fields: dict, ocr_result: dict) -> None:
         if m:
             year, month, day = (int(x) for x in m.groups())
             fields["收文日期"] = f"{year}年{month}月{day}日"
+
+
+# 类别 = 开头连续的非数字、非括号文字；其余（年份括号+序号）归入序号
+_RECEIPT_SPLIT_RE = re.compile(r"^([^\d\s\[\]〔〕【】［］（）(){}<>〈〉《》]+)\s*(.*)$")
+
+
+def split_receipt_no(receipt_no: str) -> tuple[str, str]:
+    """把收文编号拆成 (类别, 序号)：'信件[2026]100号' → ('信件', '[2026]100号')。
+
+    纯按字形拆分，不做任何校正：识别有误时照样拆（'行政上级12036]1078号' → ('行政上级', '12036]1078号')）；
+    开头没有类别文字时类别为空、整串归入序号。两段直接相连即可还原收文编号（空格除外）。
+    """
+    text = (receipt_no or "").strip()
+    if not text:
+        return "", ""
+    m = _RECEIPT_SPLIT_RE.match(text)
+    if not m:
+        return "", text
+    return m.group(1).strip(), m.group(2).strip()
+
+
+def _fill_receipt_parts(fields: dict) -> None:
+    """由最终的收文编号填充派生字段 收文类别 / 收文序号（收文编号本身保持不变）。"""
+    if not fields or "收文类别" not in fields or "收文序号" not in fields:
+        return
+    fields["收文类别"], fields["收文序号"] = split_receipt_no(fields.get("收文编号", ""))
 
 
 def guard_file_from_base64(filename: str, content_base64: str) -> dict:

@@ -9,7 +9,7 @@ import requests
 from app.services import field_extractor as fe
 from app.services import region_ocr
 from app.services.glm_upstream import CircuitBreaker, upstream_breaker
-from app.services.official_document_extractor import _apply_receipt_from_vision
+from app.services.official_document_extractor import _apply_receipt_from_vision, _fill_receipt_parts, split_receipt_no
 
 
 def _sse(*objs, done=True):
@@ -243,6 +243,54 @@ class ReceiptVisionTests(unittest.TestCase):
         empty = {}
         _apply_receipt_from_vision(empty, {"receipt_no": "X"})
         self.assertEqual(empty, {})
+
+
+class ReceiptSplitAndDeadlineTests(unittest.TestCase):
+    def test_split_receipt_no(self):
+        cases = {
+            "信件[2026]100号": ("信件", "[2026]100号"),
+            "行政上级〔2026〕1078号": ("行政上级", "〔2026〕1078号"),
+            "行政上级（2026）1078号": ("行政上级", "（2026）1078号"),
+            "行政上级12036]1078号": ("行政上级", "12036]1078号"),   # 识别有误也照样拆，不校正
+            "行政上级 [2026] 1078号": ("行政上级", "[2026] 1078号"),
+            "[2026]100号": ("", "[2026]100号"),
+            "2026-100": ("", "2026-100"),
+            "信件": ("信件", ""),
+            "": ("", ""),
+            None: ("", ""),
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(split_receipt_no(raw), expected, raw)
+
+    def test_fill_receipt_parts(self):
+        fields = {"收文编号": "信件[2026]100号", "收文类别": "", "收文序号": "", "文件标题": "T"}
+        _fill_receipt_parts(fields)
+        self.assertEqual(fields["收文编号"], "信件[2026]100号")
+        self.assertEqual((fields["收文类别"], fields["收文序号"]), ("信件", "[2026]100号"))
+        empty = {}
+        _fill_receipt_parts(empty)
+        self.assertEqual(empty, {})
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_derived_fields_not_sent_to_model_and_order_kept(self, mock_post):
+        upstream_breaker.reset()
+        # 模型即使自作主张返回了派生字段，也不采用
+        mock_post.return_value = _stream_response(_content_chunks(
+            '{"文件标题": "A", "时间节点": "2026年9月21日", "收文类别": "模型乱填"}'))
+        result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract("正文")
+        prompt = mock_post.call_args.kwargs["json"]["messages"][0]["content"]
+        field_line = next(line for line in prompt.splitlines() if line.startswith("字段："))
+        self.assertNotIn("收文类别", field_line)
+        self.assertNotIn("收文序号", field_line)
+        self.assertIn("只输出一个日期", prompt)
+        self.assertIn("北京航空航天大学", prompt)
+        self.assertNotIn("全部日期", prompt)
+        self.assertEqual(list(result), [f.name for f in fe.DEFAULT_FIELDS])
+        self.assertEqual(len(result), 14)
+        self.assertEqual(result["收文类别"], "")
+        self.assertEqual(result["时间节点"], "2026年9月21日")
+        keys = list(result)
+        self.assertEqual(keys[keys.index("收文编号"):keys.index("收文编号") + 3], ["收文编号", "收文类别", "收文序号"])
 
 
 class RequestContextTests(unittest.TestCase):
