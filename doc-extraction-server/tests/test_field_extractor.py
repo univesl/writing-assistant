@@ -59,7 +59,7 @@ class FieldExtractorTests(unittest.TestCase):
         mock_post.return_value = _stream_response(
             _content_chunks(body, usage={"completion_tokens": 30, "reasoning_tokens": 2}))
 
-        result = self.extractor.extract("正文", request_id="t1")
+        result = self.extractor.extract("正文：2026年1月1日开始，2月1日结束", request_id="t1")
 
         payload = mock_post.call_args.kwargs["json"]
         self.assertEqual(payload["reasoning_effort"], "low")
@@ -277,12 +277,14 @@ class ReceiptSplitAndDeadlineTests(unittest.TestCase):
         # 模型即使自作主张返回了派生字段，也不采用
         mock_post.return_value = _stream_response(_content_chunks(
             '{"文件标题": "A", "时间节点": "2026年9月21日", "收文类别": "模型乱填"}'))
-        result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract("正文")
+        result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract("请各高校于9月21日前报名")
         prompt = mock_post.call_args.kwargs["json"]["messages"][0]["content"]
         field_line = next(line for line in prompt.splitlines() if line.startswith("字段："))
         self.assertNotIn("收文类别", field_line)
         self.assertNotIn("收文序号", field_line)
         self.assertIn("只输出一个日期", prompt)
+        self.assertIn("不要留空", prompt)
+        self.assertIn("不得自行补上月份或日子", prompt)
         self.assertIn("北京航空航天大学", prompt)
         self.assertNotIn("全部日期", prompt)
         self.assertEqual(list(result), [f.name for f in fe.DEFAULT_FIELDS])
@@ -291,6 +293,38 @@ class ReceiptSplitAndDeadlineTests(unittest.TestCase):
         self.assertEqual(result["时间节点"], "2026年9月21日")
         keys = list(result)
         self.assertEqual(keys[keys.index("收文编号"):keys.index("收文编号") + 3], ["收文编号", "收文类别", "收文序号"])
+
+
+class DeadlineGuardTests(unittest.TestCase):
+    def test_date_in_text(self):
+        ok = fe._date_in_text
+        self.assertTrue(ok("2026年9月21日", "请于9月21日(周一)上午10时前报名"))
+        self.assertTrue(ok("2026年9月28日", "定于2026 年 9 月 28 日至30日举办"))
+        self.assertTrue(ok("2026年9月28日", "9月28—30日培训"))
+        self.assertTrue(ok("2026年3月10日", "截止 2026-03-10"))
+        self.assertTrue(ok("1996年10月5日", "国务院 一九九六年十月五日"))
+        self.assertTrue(ok("2004年8月4日", "二○○四年八月四日"))
+        self.assertTrue(ok("2025年12月21日", "十二月二十一日"))
+        self.assertFalse(ok("1996年11月1日", "大检查从1996年11月份开始，于11月初进点"))
+        self.assertFalse(ok("2006年1月1日", "同意于2006—2007年开展调查"))
+        self.assertFalse(ok("2026年1月2日", "于11月21日前"))   # 不能把 11月21日 当成 1月2日
+        self.assertFalse(ok("2026年2月1日", "十二月一日"))
+        self.assertFalse(ok("", "9月21日"))
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_fabricated_deadline_falls_back_to_signing_date(self, mock_post):
+        upstream_breaker.reset()
+        text = "大检查从1996年11月份开始。国务院 一九九六年十月五日"
+        mock_post.return_value = _stream_response(_content_chunks('{"时间节点": "1996年11月1日", "原文日期": "1996年10月5日"}'))
+        result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract(text)
+        self.assertEqual(result["时间节点"], "1996年10月5日")
+
+    @patch("app.services.field_extractor.requests.post")
+    def test_real_deadline_is_kept(self, mock_post):
+        upstream_breaker.reset()
+        mock_post.return_value = _stream_response(_content_chunks('{"时间节点": "2026年9月21日", "原文日期": "2026年9月17日"}'))
+        result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract("请各单位于9月21日前报名。2026年9月17日")
+        self.assertEqual(result["时间节点"], "2026年9月21日")
 
 
 class RequestContextTests(unittest.TestCase):

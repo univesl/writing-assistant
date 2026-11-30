@@ -166,7 +166,24 @@ class FieldExtractor:
         llm_results = self._extract_by_llm(content, llm_fields, supplemental_content)
 
         # 按字段定义的顺序输出，确保所有字段都有值（找不到的填空字符串）
-        return {f.name: llm_results.get(f.name, "") for f in self.fields}
+        results = {f.name: llm_results.get(f.name, "") for f in self.fields}
+        self._verify_deadline(results, content)
+        return results
+
+    def _verify_deadline(self, results: Dict[str, str], content: str) -> None:
+        """时间节点防编造：模型给的日期必须能在原文里找到对应的"几月几日"，否则退到落款的成文日期。
+
+        实测模型会把"11月份开始""2006—2007年"补成"11月1日""1月1日"，提示词约束不住，所以用代码核对。
+        """
+        deadline = results.get("时间节点", "")
+        if not deadline or _date_in_text(deadline, content):
+            return
+        fallback = results.get("原文日期", "")
+        if not _date_in_text(fallback, content):
+            fallback = ""
+        print(f"[字段提取] {now_str()} rid={getattr(self, 'request_id', '-')} 时间节点 {deadline!r} 原文中找不到对应日期，"
+              f"改用成文日期 {fallback!r}", flush=True)
+        results["时间节点"] = fallback
 
     def extract_from_file(self, file_path: Path) -> Dict[str, str]:
         """从 Markdown 文件提取字段"""
@@ -241,7 +258,7 @@ class FieldExtractor:
 - 收文编号=【收文登记章识别结果】里本校的收文编号那一行（如"行政上级[2026]1078号"），与来文字号是两回事，不要混填；识别结果里有该行就原样填入（哪怕数字可能有误），没有才为空；
 {receipt_date_rule}- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）不是原文日期，不要拿它填原文日期；
 - 日期输出"2024年3月15日"格式；紧急程度取关键词（特急/急件/加急/平件），无明文则为空；
-- 时间节点=**只输出一个日期**：正文中要求本单位在某个时间前（或某个时间）做某事的节点，如报送/报名/反馈/提交的截止日期、会议或培训的举办日期、报到日期、办理时限。本单位指{OWN_UNIT_NAME}（{OWN_UNIT_ALIASES}），正文中"各高校""各高等学校""各有关高校""各单位""各有关单位""各学院""各部门"等包含本单位的称呼也算本单位；只针对其他特定单位或其他地区的日期不算。符合条件的日期有多个时，取其中时间最早（最先到来）的那一个；日期是一个区间时取起始日；原文省略年份的按成文日期所在年份补全。落款的成文日期、引用其他文件的日期、背景叙述中的日期、【收文登记章识别结果】里的日期都不算。没有符合条件的日期则为空。只输出日期本身，不带任何事项或说明文字。"""
+- 时间节点=**只输出一个日期**：正文中要求本单位在某个时间前（或某个时间）做某事的节点，如报送/报名/反馈/提交的截止日期、会议或培训的举办日期、报到日期、办理时限。本单位指{OWN_UNIT_NAME}（{OWN_UNIT_ALIASES}），正文中"各高校""各高等学校""各有关高校""各单位""各有关单位""各学院""各部门"等包含本单位的称呼也算本单位；只针对其他特定单位或其他地区的日期不算。符合条件的日期有多个时，取其中时间最早（最先到来）的那一个；日期是一个区间时取起始日；原文省略年份的按成文日期所在年份补全。只采用原文明确写到具体哪一日的日期：只写到年或月的（如"11月份""2006—2007年"）以及"月初""春节前""年底前"这类模糊说法一律不算，更不得自行补上月份或日子。落款的成文日期、引用其他文件的日期、背景叙述中的日期都不算这类节点。如果正文里没有针对本单位的节点，不要留空，按顺序退而求其次：①取正文中针对其他单位或泛指的时间要求里最早到来的那个；②仍没有，就取正文中出现的最晚的一个日期（通常是落款的成文日期）。【收文登记章识别结果】里的日期任何情况下都不用。只有正文完全没有日期时才为空。只输出日期本身，不带任何事项或说明文字。"""
 
         if supplemental_content:
             supplemental_prompt = f"\n\n【收文登记章识别结果】（首页左上角，含本校收文编号、收文日期等）\n{supplemental_content[:3000]}\n"
@@ -429,6 +446,36 @@ class FieldExtractor:
             "filled": filled,
             "fill_rate": f"{filled/len(self.fields)*100:.1f}%"
         }
+
+
+_CN_DIGITS = "〇一二三四五六七八九"
+_OUT_DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+
+
+def _cn_number(n: int) -> str:
+    """1~31 的中文数字写法（十、十一、二十、二十一、三十一）。"""
+    if n < 10:
+        return _CN_DIGITS[n]
+    tens, ones = divmod(n, 10)
+    return ("" if tens == 1 else _CN_DIGITS[tens]) + "十" + (_CN_DIGITS[ones] if ones else "")
+
+
+def _date_in_text(date_text: str, content: str) -> bool:
+    """模型给出的"X年M月D日"是否真的出现在原文中（原文须明确写到月和日）。
+
+    兼容：阿拉伯数字（可带空格、前导 0）、"9月28—30日"这类区间起始日、2026-03-10 / 2026.3.10、中文数字（十月五日）。
+    只核对"月+日"（原文常省略年份），目的是拦住把"11月份""2006—2007年"补全成具体日期的编造。
+    """
+    m = _OUT_DATE_RE.search(date_text or "")
+    if not m:
+        return False
+    year, month, day = (int(x) for x in m.groups())
+    patterns = [
+        rf"(?<!\d)0?{month}\s*月\s*0?{day}(?!\d)",
+        rf"(?<!\d){year}\s*[-./]\s*0?{month}\s*[-./]\s*0?{day}(?!\d)",
+        rf"(?<![一二三四五六七八九十]){_cn_number(month)}月{_cn_number(day)}[日号]",
+    ]
+    return any(re.search(p, content) for p in patterns)
 
 
 def _cap_content(content: str) -> str:
