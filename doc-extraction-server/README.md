@@ -1,5 +1,11 @@
 # doc-extraction 公文解析服务
 
+> **维护须知（请先读）**
+> - 本目录位于 `univesl/writing-assistant` 仓库内，但与仓库里的 writing-assistant 分开维护：**只改 `doc-extraction-server/`，只推 `dev` 分支**，不要动仓库里的其他目录。
+> - 线上服务在 **10.212.84.148 的 `/root/doc-extraction`**（Docker Compose，对外地址 `https://85af8f.xhang.buaa.edu.cn:52811`），部署与更新方式见第 3 节；那里的 `VERSION` 文件记录当前部署的提交号。
+> - **不要在服务器上另建仓库或直接改代码**：先在本仓库改好、测试、推送，再按第 3 节打包部署。服务器上的 `.env`、`.env.p2p` 含密钥，不入库。
+> - A800 上的 `doc-extract` screen 会话是旧版本副本，已不接收外部请求，排查问题请看新服务器。
+
 无状态的公文解析微服务，对外提供三类能力：
 
 1. **内容检查**（`file-guard` / `text-guard`）：解析文件 → 原文交给上游二合一检查接口（敏感 + 不规范表述 + 错别字），**响应原样透传**给调用方，不增删改任何字段；
