@@ -375,6 +375,42 @@ class DeadlineGuardTests(unittest.TestCase):
         self.assertEqual(result["时间节点"], "2026年9月21日")
 
 
+class HeadingTitleTests(unittest.TestCase):
+    def test_duplicated_heading_unit(self):
+        dup = fe._duplicated_heading_unit
+        self.assertEqual(dup("中国气象局办公室\n\n中国气象局办公室\n\n关于召开推进会的通知\n正文"), "中国气象局办公室")
+        self.assertEqual(dup("中国气象局 办公室\n中国气象局办公室\n关于 召开会议的通知"), "中国气象局办公室")
+        # 普通红头文件：版头只出现一次
+        self.assertEqual(dup("北京市教育委员会\n\n关于举办培训班的通知\n各区教委："), "")
+        self.assertEqual(dup("北京航空航天大学文件\n北京航空航天大学文件\n关于开展检查的通知"), "")
+        self.assertEqual(dup("国务院\n国务院\n全国经济普查条例"), "")        # 第三行不是"关于"
+        self.assertEqual(dup("京教发〔2026〕31号\n京教发〔2026〕31号\n关于召开会议的通知"), "")
+        self.assertEqual(dup(""), "")
+
+    def _run(self, content, model_title):
+        upstream_breaker.reset()
+        with patch("app.services.field_extractor.requests.post") as mock_post:
+            mock_post.return_value = _stream_response(_content_chunks(json.dumps({"文件标题": model_title}, ensure_ascii=False)))
+            result = fe.FieldExtractor(llm_config={"model": "m", "base_url": "http://u/v1", "api_key": "k"}).extract(content)
+            messages = mock_post.call_args.kwargs["json"]["messages"]
+        return result["文件标题"], messages[0]["content"], messages[1]["content"]
+
+    def test_duplicate_heading_title_gets_unit(self):
+        content = "中国气象局办公室\n\n中国气象局办公室\n\n关于召开推进会的通知\n正文"
+        title, prompt, _ = self._run(content, "关于召开推进会的通知")
+        self.assertEqual(title, "中国气象局办公室关于召开推进会的通知")      # 模型漏了，代码补上
+        self.assertIn('文件标题必须以"中国气象局办公室"开头', prompt)
+        title, _, _ = self._run(content, "中国气象局办公室关于召开推进会的通知")
+        self.assertEqual(title, "中国气象局办公室关于召开推进会的通知")      # 模型照做了，不重复拼接
+
+    def test_normal_letterhead_not_prepended(self):
+        title, prompt, user = self._run("北京市教育委员会\n\n关于举办培训班的通知\n各区教委：", "关于举办培训班的通知")
+        self.assertEqual(title, "关于举办培训班的通知")
+        self.assertNotIn("连续出现两次", prompt)
+        self.assertNotIn("请核对文件标题", user)
+        self.assertIn('不取"XX大学文件"类版头', prompt)
+
+
 class RequestContextTests(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient

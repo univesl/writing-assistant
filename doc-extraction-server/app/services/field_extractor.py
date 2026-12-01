@@ -161,6 +161,7 @@ class FieldExtractor:
         """
         self.last_error = None  # 最近一次失败原因（成功为 None），供上层区分故障类型
         self.request_id = request_id
+        self.heading_unit = _duplicated_heading_unit(content)
         # 模型只提取非派生字段；派生字段（收文类别/收文序号）先占位为空，由上层从收文编号拆分填入
         llm_fields = [f for f in self.fields if not f.derived]
         llm_results = self._extract_by_llm(content, llm_fields, supplemental_content)
@@ -168,7 +169,14 @@ class FieldExtractor:
         # 按字段定义的顺序输出，确保所有字段都有值（找不到的填空字符串）
         results = {f.name: llm_results.get(f.name, "") for f in self.fields}
         self._verify_deadline(results, content)
+        self._fix_title_with_heading_unit(results)
         return results
+
+    def _fix_title_with_heading_unit(self, results: Dict[str, str]) -> None:
+        """版头与标题首行重复的文件：标题缺了开头的单位名时由代码补上（不依赖模型是否照做）。"""
+        unit, title = getattr(self, "heading_unit", ""), results.get("文件标题", "")
+        if unit and title and not title.startswith(unit):
+            results["文件标题"] = unit + title
 
     def _verify_deadline(self, results: Dict[str, str], content: str) -> None:
         """时间节点防编造：模型给的日期必须能在原文里找到对应的"几月几日"，否则退到落款的成文日期。
@@ -247,13 +255,18 @@ class FieldExtractor:
         # 2026-09-21: 精简 prompt——冗长规则措辞会触发 GLM 超长思考（1.5万+字），
         # 耗尽 max_tokens 导致正文为空；紧凑版实测可正常输出全部字段
         field_names = "、".join(f.name for f in fields)
+        # 2026-12-01: 版头与标题首行是同一单位名（开头连续两行相同）时由代码判定，只对这类文件要求标题带单位名。
+        # 此前对所有文件都这样提示，模型会把普通红头文件的版头也拼进标题。
+        heading_unit = getattr(self, "heading_unit", "")
+        title_rule = (f'本文开头"{heading_unit}"连续出现两次：第一处是版头，第二处是标题首行，'
+                      f'文件标题必须以"{heading_unit}"开头并接上后面的事由；') if heading_unit else ""
         if RECEIPT_DATE_ENABLED:
             receipt_date_rule = "- 收文日期=【收文登记章识别结果】里的日期（Date 行），有就填，没有则为空；\n"
         else:
             receipt_date_rule = "- 收文日期一律为空字符串（暂不识别）；\n"
         system_prompt = f"""从公文中提取字段，输出JSON对象（键为字段名，未提及的字段值为""），只输出JSON不输出其他内容。
 字段：{field_names}
-规则：文件标题=首页正式标题的全部文字，合并换行，保留题内所有单位名（含联合发文）。尤其注意扫描公文的版头和标题首行可能重复：若开头依次为“甲局办公室 / 甲局办公室 / 关于开展检查 / 的通知”（斜线代表换行或空行），第一行是版头，第二行是标题首行，输出“甲局办公室关于开展检查的通知”。来文单位字段也要照常填写。若是“甲局文件 / 甲发〔2026〕1号 / 关于开展检查的通知”，输出“关于开展检查的通知”。只取原题，不从版头、落款补词；编号按原文样式保留标点（〔〕[]【】）；
+规则：文件标题取具体事由标题（如"关于XX的通知"），标题跨多行时合并为一行，不取"XX大学文件"类版头；{title_rule}编号按原文样式保留标点（〔〕[]【】）；
 - 来文字号=发文机关的文号（标题下方或版头处，如"京气发〔2026〕31号"），正文没有则为空；
 - 收文编号=【收文登记章识别结果】里本校的收文编号那一行（样式是"类别文字+[四位年份]+序号+号"，年份外只会是方括号[]），与来文字号是两回事，不要混填；识别结果里有该行就原样填入（哪怕数字可能有误）；没有【收文登记章识别结果】或其中没有该行时必须为空，不得编造；
 {receipt_date_rule}- 原文日期=正文落款处的成文日期；【收文登记章识别结果】里的日期（收文/传真时间）不是原文日期，不要拿它填原文日期；
@@ -264,11 +277,7 @@ class FieldExtractor:
             supplemental_prompt = f"\n\n【收文登记章识别结果】（首页左上角，含本校收文编号、收文日期等）\n{supplemental_content[:3000]}\n"
         else:
             supplemental_prompt = ""
-        user_content = (
-            content + supplemental_prompt
-            + "\n\n请核对文件标题再输出 JSON：若正文开头连续两次出现同一单位名，随后是事由和文种，"
-            "第二处单位名就是标题首行。把该行与事由原文合成完整文件标题。"
-        )
+        user_content = content + supplemental_prompt
 
         # 2026-09-16: 对上游瞬时故障(限流/网关超时/网络抖动)自动重试，避免静默返回空字段
         retryable_status = UPSTREAM_FAILURE_STATUS
@@ -480,6 +489,23 @@ def _date_in_text(date_text: str, content: str) -> bool:
         rf"(?<![一二三四五六七八九十]){_cn_number(month)}月{_cn_number(day)}[日号]",
     ]
     return any(re.search(p, content) for p in patterns)
+
+
+def _duplicated_heading_unit(content: str) -> str:
+    """开头两行是同一个单位名、第三行以"关于"开头时，返回该单位名，否则返回空串。
+
+    对应扫描公文"版头 = 标题首行"的排版（如：中国气象局办公室 / 中国气象局办公室 / 关于召开…的通知），
+    这时第二处单位名属于标题。只认这种确定的形态；普通红头文件（版头只出现一次）不受影响。
+    """
+    lines = [re.sub(r"\s+", "", line) for line in (content or "").splitlines()]
+    lines = [line for line in lines if line][:3]
+    if len(lines) < 3:
+        return ""
+    first, second, third = lines
+    if (first == second and 2 <= len(first) <= 30 and third.startswith("关于")
+            and not first.endswith("文件") and not re.search(r"[\d〔〕\[\]（）()：:，,。]", first)):
+        return first
+    return ""
 
 
 def _cap_content(content: str) -> str:
